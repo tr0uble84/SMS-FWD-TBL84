@@ -66,6 +66,7 @@ class ForwardingService
 
         match ($channel->type) {
             'email' => $this->deliverEmail($c, $log, $title, $text),
+            'gmail' => $this->deliverGmail($c, $title, $text),
             'telegram' => $this->deliverTelegram($c, $text),
             'webhook' => $this->deliverWebhook($c, $log),
             'discord' => $this->postOk(Http::asJson()->post($c['url'] ?? '', ['content' => $text])),
@@ -101,6 +102,42 @@ class ForwardingService
             ->text($text);
 
         $mailer->send($email);
+    }
+
+    /**
+     * Send via the user's connected Gmail (OAuth). Delivers the forwarded SMS
+     * from their own account to their own inbox.
+     */
+    private function deliverGmail(array $c, string $title, string $text): void
+    {
+        $email = $c['email'] ?? '';
+        $refresh = $c['refresh_token'] ?? '';
+
+        // Exchange refresh token for a short-lived access token.
+        $tok = Http::asForm()->post('https://oauth2.googleapis.com/token', [
+            'client_id' => config('services.google.client_id'),
+            'client_secret' => config('services.google.client_secret'),
+            'refresh_token' => $refresh,
+            'grant_type' => 'refresh_token',
+        ]);
+        if (! $tok->successful()) {
+            throw new \RuntimeException('Gmail auth refresh failed: '.$tok->status());
+        }
+        $access = $tok->json('access_token');
+
+        $mime = "From: {$email}\r\nTo: {$email}\r\n"
+            .'Subject: '.$this->encodeHeader($title)."\r\n"
+            ."MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n"
+            .$text;
+        $raw = rtrim(strtr(base64_encode($mime), '+/', '-_'), '=');
+
+        $this->postOk(Http::withToken($access)
+            ->post('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', ['raw' => $raw]));
+    }
+
+    private function encodeHeader(string $s): string
+    {
+        return '=?UTF-8?B?'.base64_encode($s).'?=';
     }
 
     private function deliverTelegram(array $c, string $text): void

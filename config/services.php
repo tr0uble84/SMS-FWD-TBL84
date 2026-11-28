@@ -35,4 +35,12 @@ return [
         ],
     ],
 
+    // Google OAuth — lets users connect their own Gmail to send forwards
+    // without typing SMTP passwords. One OAuth client for the whole platform.
+    'google' => [
+        'client_id' => env('GOOGLE_CLIENT_ID'),
+        'client_secret' => env('GOOGLE_CLIENT_SECRET'),
+        'redirect' => env('GOOGLE_REDIRECT_URI', env('APP_URL').'/oauth/google/callback'),
+    ],
+
 ];

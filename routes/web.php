@@ -6,6 +6,7 @@ use App\Http\Controllers\Auth\PasswordResetController;
 use App\Http\Controllers\Auth\RegisterController;
 use App\Http\Controllers\ChannelController;
 use App\Http\Controllers\DashboardController;
+use App\Http\Controllers\GmailOAuthController;
 use App\Http\Controllers\RuleController;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Route;
@@ -31,6 +32,9 @@ Route::middleware('auth')->group(function () {
     Route::post('logout', [LoginController::class, 'logout'])->name('logout');
 
     Route::get('dashboard', [DashboardController::class, 'index'])->name('dashboard');
+
+    Route::get('oauth/google/redirect', [GmailOAuthController::class, 'redirect'])->name('oauth.google.redirect');
+    Route::get('oauth/google/callback', [GmailOAuthController::class, 'callback'])->name('oauth.google.callback');
 
     Route::get('channels', [ChannelController::class, 'index'])->name('channels.index');
     Route::post('channels', [ChannelController::class, 'store'])->name('channels.store');

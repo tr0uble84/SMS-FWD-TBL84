@@ -17,6 +17,11 @@ class ChannelTypes
     public static function all(): array
     {
         return [
+            'gmail' => [
+                'label' => 'Gmail (connect account)',
+                'oauth' => 'google',   // created via OAuth, not the manual form
+                'fields' => [],
+            ],
             'email' => [
                 'label' => 'Email (SMTP)',
                 'fields' => [
@@ -124,6 +129,17 @@ class ChannelTypes
         return array_keys(self::all());
     }
 
+    /** Types the user creates from the manual add-channel form (excludes OAuth). */
+    public static function manualTypes(): array
+    {
+        return array_filter(self::all(), fn ($def) => empty($def['oauth']));
+    }
+
+    public static function isOauth(string $type): bool
+    {
+        return ! empty(self::all()[$type]['oauth'] ?? null);
+    }
+
     public static function fields(string $type): array
     {
         return self::all()[$type]['fields'] ?? [];
@@ -137,7 +153,8 @@ class ChannelTypes
     /** All field names across every type that should be treated as secret. */
     public static function secretKeys(): array
     {
-        $keys = [];
+        // Base secrets not tied to a visible field (e.g. OAuth tokens).
+        $keys = ['refresh_token', 'access_token'];
         foreach (self::all() as $def) {
             foreach ($def['fields'] as $f) {
                 if (! empty($f['secret'])) {

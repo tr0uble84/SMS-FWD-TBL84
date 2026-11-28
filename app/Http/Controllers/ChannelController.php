@@ -13,14 +13,15 @@ class ChannelController extends Controller
     {
         return view('channels.index', [
             'channels' => $request->user()->channels()->latest()->get(),
-            'types' => ChannelTypes::all(),
+            'types' => ChannelTypes::manualTypes(),
+            'gmailEnabled' => filled(config('services.google.client_id')),
         ]);
     }
 
     public function store(Request $request)
     {
         $data = $request->validate([
-            'type' => ['required', Rule::in(ChannelTypes::types())],
+            'type' => ['required', Rule::in(array_keys(ChannelTypes::manualTypes()))],
             'label' => ['nullable', 'string', 'max:255'],
         ]);
 

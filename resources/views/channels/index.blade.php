@@ -33,6 +33,19 @@
         @endforelse
     </div>
 
+    <div class="space-y-6">
+    @if ($gmailEnabled)
+    <div class="bg-white rounded-2xl shadow-sm p-5">
+        <h2 class="font-semibold mb-1">Connect your Gmail</h2>
+        <p class="text-sm text-slate-500 mb-3">One click — sign in with Google and your texts forward to your Gmail. No password or app setup.</p>
+        <a href="{{ route('oauth.google.redirect') }}"
+           class="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-4 py-2 font-medium hover:bg-slate-50">
+            <svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.9 2.4 30.3 0 24 0 14.6 0 6.4 5.4 2.6 13.2l7.9 6.1C12.4 13.2 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.6c0-1.6-.1-3.1-.4-4.6H24v9.1h12.4c-.5 2.9-2.1 5.3-4.6 7l7.1 5.5c4.2-3.9 6.8-9.6 6.8-17z"/><path fill="#FBBC05" d="M10.5 28.3c-.5-1.4-.8-2.9-.8-4.3s.3-3 .8-4.3l-7.9-6.1C1 16.9 0 20.3 0 24s1 7.1 2.6 10.4l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.3 0 11.6-2.1 15.5-5.7l-7.1-5.5c-2 1.3-4.5 2.1-8.4 2.1-6.3 0-11.6-3.7-13.5-9.1l-7.9 6.1C6.4 42.6 14.6 48 24 48z"/></svg>
+            Add my Gmail account
+        </a>
+    </div>
+    @endif
+
     <div class="bg-white rounded-2xl shadow-sm p-5">
         <h2 class="font-semibold mb-3">Add a channel</h2>
         <form method="POST" action="{{ route('channels.store') }}" class="space-y-3" id="channelForm">@csrf
@@ -64,6 +77,7 @@
 
             <button class="w-full rounded-lg bg-indigo-600 text-white py-2 font-medium hover:bg-indigo-700">Add channel</button>
         </form>
+    </div>
     </div>
 </div>
 

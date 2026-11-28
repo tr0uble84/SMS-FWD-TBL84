@@ -1,6 +1,20 @@
 @extends('layouts.app')
 @section('title', 'Dashboard')
 @section('content')
+<div class="bg-gradient-to-r from-indigo-600 to-violet-600 rounded-2xl p-6 mb-8 text-white flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+    <div>
+        <h2 class="text-lg font-semibold">Get the Android app</h2>
+        <p class="text-indigo-100 text-sm mt-1">Install it on your phone, sign in with this account, and it forwards your incoming SMS to the channels you set below.</p>
+    </div>
+    @if (config('app.apk_url'))
+        <a href="{{ config('app.apk_url') }}" class="shrink-0 inline-flex items-center gap-2 bg-white text-indigo-700 font-medium rounded-lg px-5 py-2.5 hover:bg-indigo-50">
+            Download APK{{ config('app.apk_version') ? ' ('.config('app.apk_version').')' : '' }}
+        </a>
+    @else
+        <span class="shrink-0 inline-flex items-center gap-2 bg-white/20 text-white font-medium rounded-lg px-5 py-2.5">App coming soon</span>
+    @endif
+</div>
+
 <div class="grid sm:grid-cols-3 gap-4 mb-8">
     <div class="bg-white rounded-2xl p-5 shadow-sm">
         <div class="text-3xl font-bold">{{ $devices->count() }}</div>

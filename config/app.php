@@ -123,4 +123,8 @@ return [
         'store' => env('APP_MAINTENANCE_STORE', 'database'),
     ],
 
+    // Public download URL for the Android app (APK). Empty = "coming soon".
+    'apk_url' => env('APK_URL', ''),
+    'apk_version' => env('APK_VERSION', ''),
+
 ];

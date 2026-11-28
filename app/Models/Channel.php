@@ -38,7 +38,7 @@ class Channel extends Model
      */
     public function safeConfig(): array
     {
-        $secretKeys = ['password', 'bot_token', 'secret', 'api_key'];
+        $secretKeys = \App\Support\ChannelTypes::secretKeys();
         $out = [];
         foreach ((array) $this->config as $k => $v) {
             $out[$k] = in_array($k, $secretKeys, true) && filled($v) ? '********' : $v;

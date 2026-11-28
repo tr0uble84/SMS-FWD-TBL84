@@ -3,7 +3,9 @@
 namespace App\Http\Controllers;
 
 use App\Models\Channel;
+use App\Support\ChannelTypes;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class ChannelController extends Controller
 {
@@ -11,13 +13,14 @@ class ChannelController extends Controller
     {
         return view('channels.index', [
             'channels' => $request->user()->channels()->latest()->get(),
+            'types' => ChannelTypes::all(),
         ]);
     }
 
     public function store(Request $request)
     {
         $data = $request->validate([
-            'type' => ['required', 'in:email,telegram,webhook'],
+            'type' => ['required', Rule::in(ChannelTypes::types())],
             'label' => ['nullable', 'string', 'max:255'],
         ]);
 
@@ -28,7 +31,7 @@ class ChannelController extends Controller
             'config' => $this->configFor($request, $data['type'], []),
         ]);
 
-        return redirect()->route('channels.index')->with('status', ucfirst($channel->type).' channel added.');
+        return redirect()->route('channels.index')->with('status', ChannelTypes::label($channel->type).' channel added.');
     }
 
     public function update(Request $request, Channel $channel)
@@ -54,32 +57,31 @@ class ChannelController extends Controller
         return redirect()->route('channels.index')->with('status', 'Channel removed.');
     }
 
-    /** Build the config array per type; preserve existing secret if left blank. */
+    /**
+     * Build the config array from the type's declared fields. A blank secret
+     * field preserves the previously stored value (so editing a channel doesn't
+     * wipe its password/token).
+     */
     private function configFor(Request $request, string $type, array $existing): array
     {
-        $keep = fn (string $key, string $input) => filled($request->input($input))
-            ? $request->input($input)
-            : ($existing[$key] ?? null);
+        $config = [];
+        foreach (ChannelTypes::fields($type) as $field) {
+            $name = $field['name'];
+            $input = $request->input($name);
+            $isSecret = ! empty($field['secret']);
 
-        return match ($type) {
-            'email' => [
-                'host' => $request->input('host', $existing['host'] ?? 'smtp.mandrillapp.com'),
-                'port' => (int) $request->input('port', $existing['port'] ?? 587),
-                'username' => $request->input('username', $existing['username'] ?? null),
-                'password' => $keep('password', 'password'),
-                'from' => $request->input('from', $existing['from'] ?? null),
-                'to' => $request->input('to', $existing['to'] ?? null),
-            ],
-            'telegram' => [
-                'bot_token' => $keep('bot_token', 'bot_token'),
-                'chat_id' => $request->input('chat_id', $existing['chat_id'] ?? null),
-            ],
-            'webhook' => [
-                'url' => $request->input('url', $existing['url'] ?? null),
-                'secret' => $keep('secret', 'secret'),
-            ],
-            default => [],
-        };
+            if ($isSecret && (is_null($input) || $input === '')) {
+                $value = $existing[$name] ?? null; // keep existing secret
+            } elseif (is_null($input) || $input === '') {
+                $value = $existing[$name] ?? ($field['default'] ?? null);
+            } else {
+                $value = ($field['type'] ?? 'text') === 'number' ? (int) $input : $input;
+            }
+
+            $config[$name] = $value;
+        }
+
+        return $config;
     }
 
     private function authorizeOwner(Request $request, Channel $channel): void

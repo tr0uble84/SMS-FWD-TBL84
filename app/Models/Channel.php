@@ -28,7 +28,7 @@ class Channel extends Model
 
     public function rules(): BelongsToMany
     {
-        return $this->belongsToMany(Rule::class);
+        return $this->belongsToMany(Rule::class, 'rule_channel');
     }
 
     /**

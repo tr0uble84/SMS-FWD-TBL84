@@ -1,0 +1,12 @@
+.git
+.github
+node_modules
+vendor
+tests
+storage/*.key
+.env
+.env.*
+!.env.example
+*.md
+Dockerfile
+.dockerignore

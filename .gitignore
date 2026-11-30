@@ -1,0 +1,6 @@
+config.php
+.env
+sms.db
+sms.db-wal
+sms.db-shm
+*.log

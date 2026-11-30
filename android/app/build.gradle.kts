@@ -11,8 +11,8 @@ android {
         applicationId = "com.cfbtel.smsfwd"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
         // Base URL of the SMS-FWD backend. Override at build time if needed.
         buildConfigField("String", "API_BASE", "\"https://sms.calljay.com\"")
     }

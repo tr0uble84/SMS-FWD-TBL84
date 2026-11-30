@@ -6,13 +6,24 @@ FreePBX. Not related to the Laravel SMS-FWD SaaS on `main` — this lives on its
 own orphan branch so you can pull just these files onto the PBX.
 
 ## What it does
-- **Inbox** — incoming texts grouped into conversations by phone number
-- **Thread view** — open a conversation, read the full history
-- **Reply inline** — reply right in the thread
-- **Compose** — ✎ New to text any number
+- **Lines (DIDs)** — a Line menu lets you pick one of your numbers (or "All lines"); you see everyone who texted *that* line
+- **Inbox** — incoming texts grouped into conversations by sender, per line
+- **Thread view** — open a conversation, read the full back-and-forth as one chain
+- **Reply inline** — reply right in the chain; their answers land in the same chain
+- **Compose** — ✎ New to text any number, sent from the selected line
 - **Auto-refresh** — polls every 5s, new inbound texts appear on their own
-- **Receive** — inbound arrives via a webhook (TG200 "SMS to HTTP")
-- **Send** — outbound via the TG200 HTTP API
+- **Receive** — inbound arrives via a webhook (TG200 "SMS to HTTP"), tagged to the line/port it came in on
+- **Send** — outbound via the TG200 HTTP API, from the correct SIM port for the line
+
+The same sender texting two different lines stays as two separate chains.
+
+## Lines / DIDs
+With one SIM you can ignore this — the portal shows a single line using `TG_PORT`.
+To name the line or add more SIMs, set `DIDS_JSON` in `config.php` (see
+`config.sample.php`): one entry per line with `label`, `number` (display only),
+and `port` (the TG200 SIM/trunk port). The webhook accepts a `port` field so
+inbound texts attach to the right line; if the gateway sends no port, they go to
+the first line.
 
 Backend: PHP built-in server + SQLite. No framework, no Composer.
 

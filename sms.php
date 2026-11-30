@@ -279,6 +279,15 @@ $DIDS = dids();
  .empty{flex:1;display:flex;align-items:center;justify-content:center;color:var(--mut);font-size:14px;text-align:center;padding:20px}
  #toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#1e293b;border:1px solid var(--line);padding:10px 16px;border-radius:10px;font-size:13px;opacity:0;transition:.25s;pointer-events:none;z-index:20}
  #toast.show{opacity:1}
+ #newModal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:30}
+ #newModal .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px;width:330px;max-width:90vw}
+ #newModal h3{margin:0 0 16px;font-size:16px}
+ #newModal label{display:block;font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em;margin:0 0 6px}
+ #newModal select,#newModal input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font-size:14px;margin-bottom:14px}
+ #newModal .row{display:flex;gap:10px;justify-content:flex-end}
+ #newModal .row button{padding:9px 16px;border:0;border-radius:9px;font-size:14px;font-weight:600;cursor:pointer}
+ #newCancel{background:#1b2740;color:var(--txt)}
+ #newStart{background:var(--blue);color:#fff}
  @media(max-width:720px){#side{width:100%;min-width:0} body.viewing #side{display:none} body:not(.viewing) #main{display:none}}
 </style></head><body>
  <div id="side">
@@ -304,6 +313,12 @@ $DIDS = dids();
   </div>
  </div>
  <div id="toast"></div>
+ <div id="newModal"><div class="card">
+   <h3>New message</h3>
+   <div id="newLineWrap"><label>From line</label><select id="newLine"></select></div>
+   <label>To</label><input id="newNum" placeholder="Phone number, e.g. +968…" inputmode="tel" autocomplete="off">
+   <div class="row"><button id="newCancel">Cancel</button><button id="newStart">Start</button></div>
+ </div></div>
 <script>
 const DIDS = <?php echo json_encode(array_values($DIDS)); ?>;
 const $ = s => document.querySelector(s);
@@ -385,16 +400,34 @@ async function poll(){
  }catch(e){}
 }
 $('#lineSel').onchange=function(){lineFilter=this.value;current=null;$('#conv').style.display='none';$('#emptyPane').style.display='flex';loadThreads();};
-$('#newBtn').onclick=()=>{
- let port=lineFilter;
- if(port==='*'){
-   if(DIDS.length===1){port=DIDS[0].port;}
-   else{const pick=prompt('Send from which line?\n'+DIDS.map((d,i)=>(i+1)+') '+d.label).join('\n'),'1');
-        const i=parseInt(pick,10)-1;if(isNaN(i)||!DIDS[i])return;port=DIDS[i].port;}
- }
- const n=prompt('Send to (phone number, e.g. +968…):');
- if(n&&n.trim()){ $('#lineSel').value=port; lineFilter=port; openThread(n.trim(),port); setTimeout(()=>$('#box').focus(),100); }
-};
+// build the "From line" dropdown inside the New-message modal
+(function(){
+ const sel=$('#newLine'); sel.innerHTML='';
+ for(const d of DIDS){const o=document.createElement('option');o.value=d.port;
+   o.textContent=d.label+(d.number?('  ('+d.number+')'):'');sel.appendChild(o);}
+ $('#newLineWrap').style.display = DIDS.length>1 ? 'block':'none'; // hide if only one line
+})();
+function openNew(){
+ const pre = (lineFilter!=='*') ? lineFilter : DIDS[0].port;
+ $('#newLine').value=pre;
+ $('#newNum').value='';
+ $('#newModal').style.display='flex';
+ setTimeout(()=>$('#newNum').focus(),50);
+}
+function closeNew(){ $('#newModal').style.display='none'; }
+function startNew(){
+ const num=$('#newNum').value.trim(); if(!num){ $('#newNum').focus(); return; }
+ const port=$('#newLine').value || DIDS[0].port;
+ closeNew();
+ $('#lineSel').value=port; lineFilter=port;
+ openThread(num,port);
+ setTimeout(()=>$('#box').focus(),100);
+}
+$('#newBtn').onclick=openNew;
+$('#newCancel').onclick=closeNew;
+$('#newStart').onclick=startNew;
+$('#newNum').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();startNew();}});
+$('#newModal').addEventListener('click',e=>{if(e.target===$('#newModal'))closeNew();});
 $('#backBtn').onclick=()=>{document.body.classList.remove('viewing');current=null;loadThreads();};
 $('#sendBtn').onclick=send;
 $('#box').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});

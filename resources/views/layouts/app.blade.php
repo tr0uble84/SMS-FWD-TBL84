@@ -12,6 +12,7 @@
         <div class="flex items-center gap-6">
             <a href="{{ route('dashboard') }}" class="font-bold">{{ config('app.name') }}</a>
             <a href="{{ route('dashboard') }}" class="text-sm text-slate-600 hover:text-slate-900">Dashboard</a>
+            <a href="{{ route('inbox.index') }}" class="text-sm text-slate-600 hover:text-slate-900">Inbox</a>
             <a href="{{ route('channels.index') }}" class="text-sm text-slate-600 hover:text-slate-900">Channels</a>
             <a href="{{ route('rules.index') }}" class="text-sm text-slate-600 hover:text-slate-900">Rules</a>
             @auth

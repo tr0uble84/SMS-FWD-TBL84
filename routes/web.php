@@ -7,6 +7,7 @@ use App\Http\Controllers\Auth\RegisterController;
 use App\Http\Controllers\ChannelController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\GmailOAuthController;
+use App\Http\Controllers\InboxController;
 use App\Http\Controllers\RuleController;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Route;
@@ -32,6 +33,12 @@ Route::middleware('auth')->group(function () {
     Route::post('logout', [LoginController::class, 'logout'])->name('logout');
 
     Route::get('dashboard', [DashboardController::class, 'index'])->name('dashboard');
+
+    Route::get('inbox', [InboxController::class, 'index'])->name('inbox.index');
+    Route::get('inbox/threads', [InboxController::class, 'threads'])->name('inbox.threads');
+    Route::get('inbox/thread', [InboxController::class, 'thread'])->name('inbox.thread');
+    Route::get('inbox/poll', [InboxController::class, 'poll'])->name('inbox.poll');
+    Route::post('inbox/send', [InboxController::class, 'send'])->name('inbox.send');
 
     Route::get('oauth/google/redirect', [GmailOAuthController::class, 'redirect'])->name('oauth.google.redirect');
     Route::get('oauth/google/callback', [GmailOAuthController::class, 'callback'])->name('oauth.google.callback');

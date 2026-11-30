@@ -63,6 +63,8 @@ class DeviceController extends Controller
         $log = MessageLog::create([
             'user_id' => $user->id,
             'device_id' => $device->id,
+            'direction' => 'in',
+            'peer' => $data['from'] ?? null,
             'sms_from' => $data['from'] ?? null,
             'sms_body' => $data['body'] ?? null,
             'received_at' => $data['received_at'] ?? now(),
@@ -72,6 +74,68 @@ class DeviceController extends Controller
         ForwardSmsMessage::dispatch($log->id);
 
         return response()->json(['status' => 'queued', 'log_id' => $log->id], 202);
+    }
+
+    /**
+     * Outbound queue for this device: messages the portal has queued to be
+     * sent from the phone's SIM. Returns queued items and marks them 'sending'
+     * so repeated polls don't hand the same message out twice. The app sends
+     * each via SmsManager, then confirms with POST /device/sent.
+     */
+    public function outbox(Request $request): JsonResponse
+    {
+        $device = $this->currentDevice($request);
+        if (! $device) {
+            return response()->json(['messages' => []]);
+        }
+        $device->update(['last_seen_at' => now()]);
+
+        $pending = $request->user()->messageLogs()
+            ->where('device_id', $device->id)
+            ->where('direction', 'out')
+            ->where('status', 'queued')
+            ->orderBy('id')
+            ->limit(50)
+            ->get();
+
+        $out = $pending->map(fn ($m) => [
+            'id' => $m->id,
+            'to' => $m->sms_to,
+            'body' => $m->sms_body,
+        ])->values();
+
+        if ($pending->isNotEmpty()) {
+            MessageLog::whereIn('id', $pending->pluck('id'))->update(['status' => 'sending']);
+        }
+
+        return response()->json(['messages' => $out]);
+    }
+
+    /** The app reports the result of sending one outbound message. */
+    public function sent(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'id' => ['required', 'integer'],
+            'ok' => ['required', 'boolean'],
+            'error' => ['nullable', 'string', 'max:500'],
+        ]);
+
+        $device = $this->currentDevice($request);
+        $msg = $request->user()->messageLogs()
+            ->where('direction', 'out')
+            ->when($device, fn ($q) => $q->where('device_id', $device->id))
+            ->find($data['id']);
+
+        if (! $msg) {
+            return response()->json(['ok' => false, 'error' => 'not found'], 404);
+        }
+
+        $msg->update([
+            'status' => $data['ok'] ? 'sent' : 'failed',
+            'results' => $data['ok'] ? null : [['error' => $data['error'] ?? 'send failed']],
+        ]);
+
+        return response()->json(['ok' => true]);
     }
 
     /** Lightweight keep-alive. */

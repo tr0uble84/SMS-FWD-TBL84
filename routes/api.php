@@ -19,6 +19,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::prefix('device')->group(function () {
         Route::get('config', [DeviceController::class, 'config']);
         Route::post('ingest', [DeviceController::class, 'ingest'])->middleware('throttle:120,1');
+        Route::get('outbox', [DeviceController::class, 'outbox'])->middleware('throttle:120,1');
+        Route::post('sent', [DeviceController::class, 'sent'])->middleware('throttle:120,1');
         Route::post('heartbeat', [DeviceController::class, 'heartbeat']);
     });
 });

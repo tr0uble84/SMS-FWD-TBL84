@@ -42,6 +42,20 @@ $db = new SQLite3(DB_PATH);
 $db->busyTimeout(5000);
 $db->exec('PRAGMA journal_mode=WAL');
 
+function sched_setting($db, $k) {
+    $st = $db->prepare('SELECT v FROM settings WHERE k=:k'); $st->bindValue(':k', $k);
+    $r = @$st->execute(); $row = $r ? $r->fetchArray(SQLITE3_ASSOC) : false;
+    return $row ? $row['v'] : '';
+}
+function sched_hook($db, $payload) {
+    $url = trim(sched_setting($db, 'hook_out_url')); if ($url === '' || !function_exists('curl_init')) return;
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [CURLOPT_POST=>true, CURLOPT_POSTFIELDS=>json_encode($payload, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES),
+        CURLOPT_HTTPHEADER=>['Content-Type: application/json','X-Webhook-Token: '.sched_setting($db,'hook_token')],
+        CURLOPT_RETURNTRANSFER=>true, CURLOPT_CONNECTTIMEOUT=>3, CURLOPT_TIMEOUT=>6]);
+    curl_exec($ch); curl_close($ch);
+}
+
 $now = time();
 $res = $db->query('SELECT id,number,content,port FROM scheduled WHERE status="pending" AND send_at<=' . $now . ' ORDER BY send_at ASC LIMIT 50');
 $rows = [];
@@ -72,6 +86,9 @@ foreach ($rows as $r) {
     $up->bindValue(':s', $ok ? 'sent' : 'failed');
     $up->bindValue(':id', $r['id'], SQLITE3_INTEGER);
     $up->execute();
+
+    sched_hook($db, ['event'=>'sms.out','direction'=>'out','id'=>0,'number'=>norm_number($r['number']),
+        'content'=>(string)$r['content'],'port'=>$port,'line'=>$port,'status'=>$ok?'sent':'failed','ts'=>time(),'scheduled'=>true]);
 
     fwrite(STDERR, sprintf("[%s] scheduled #%d -> %s port %s: %s%s\n",
         date('c'), $r['id'], $r['number'], $port, $ok ? 'SENT' : 'FAILED', $ok ? '' : ' (' . $err . ')'));

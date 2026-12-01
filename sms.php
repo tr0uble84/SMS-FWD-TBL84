@@ -108,18 +108,34 @@ function store_msg($dir, $number, $content, $port, $status = '') {
 /* ------------------------------------------------------- TG200 send ---- */
 function tg_send($to, $text, $port, &$err = null) {
     $to = norm_number($to);
-    $url = 'http://' . TG_IP . '/cgi/WebCGI?1500101=account=' . rawurlencode(TG_API_USER)
-         . '&password=' . rawurlencode(TG_API_PASS)
-         . '&port=' . rawurlencode($port)
-         . '&destination=' . rawurlencode($to)
-         . '&content=' . rawurlencode($text);
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER=>true, CURLOPT_TIMEOUT=>20, CURLOPT_CONNECTTIMEOUT=>10]);
-    $resp = curl_exec($ch); $errno = curl_errno($ch); $cerr = curl_error($ch); curl_close($ch);
-    if ($errno) { $err = "connection: $cerr"; return false; }
-    $low = strtolower((string)$resp);
-    if (strpos($low,'success')!==false || strpos($low,'commit')!==false || strpos($low,'"error":0')!==false) return true;
-    $err = trim(strip_tags((string)$resp));
+    // The TG200 runs an old Boa server that emits non-compliant HTTP headers
+    // (a header line with no colon, Content-Type wrapped in <angle brackets>).
+    // curl rejects that with "Header without colon" and drops the body, so we
+    // read it over a raw socket instead and scan the whole response.
+    $path = '/cgi/WebCGI?1500101=account=' . rawurlencode(TG_API_USER)
+          . '&password=' . rawurlencode(TG_API_PASS)
+          . '&port=' . rawurlencode($port)
+          . '&destination=' . rawurlencode($to)
+          . '&content=' . rawurlencode($text);
+
+    $fp = @fsockopen(TG_IP, 80, $errno, $errstr, 10);
+    if (! $fp) { $err = "connection: $errstr"; return false; }
+    fwrite($fp, "GET $path HTTP/1.1\r\nHost: " . TG_IP . "\r\nConnection: close\r\n\r\n");
+    stream_set_timeout($fp, 20);
+    $resp = stream_get_contents($fp);
+    fclose($fp);
+
+    $low = strtolower((string) $resp);
+    if (strpos($low, 'success') !== false || strpos($low, 'commit') !== false || strpos($low, '"error":0') !== false) {
+        return true;
+    }
+
+    // Report just the body (strip the HTTP headers) on a real failure.
+    $body = $resp;
+    if (($pos = strpos($resp, "\r\n\r\n")) !== false) {
+        $body = substr($resp, $pos + 4);
+    }
+    $err = trim(strip_tags((string) $body));
     if ($err === '') $err = 'gateway did not confirm';
     return false;
 }

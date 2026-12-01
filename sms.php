@@ -405,6 +405,20 @@ if (isset($_GET['api'])) {
         echo json_encode(['ok'=>true,'imported'=>$n]);
         exit;
     }
+    if ($api === 'search') {
+        $q=trim((string)($_GET['q']??''));
+        if ($q===''){ echo json_encode(['messages'=>[],'contacts'=>[]]); exit; }
+        $like='%'.$q.'%';
+        $st=db()->prepare('SELECT id,dir,number,port,content,ts FROM messages WHERE content LIKE :q OR number LIKE :q ORDER BY id DESC LIMIT 60');
+        $st->bindValue(':q',$like); $res=$st->execute(); $msgs=[];
+        while($r=$res->fetchArray(SQLITE3_ASSOC)) $msgs[]=['id'=>(int)$r['id'],'dir'=>$r['dir'],'number'=>$r['number'],'port'=>(string)$r['port'],'content'=>$r['content'],'ts'=>(int)$r['ts']];
+        $contacts=[];
+        $cs=db()->prepare('SELECT DISTINCT c.id FROM contacts c LEFT JOIN contact_numbers n ON n.contact_id=c.id WHERE c.name LIKE :q OR c.company LIKE :q OR c.email LIKE :q OR n.number LIKE :q LIMIT 25');
+        $cs->bindValue(':q',$like); $cr=$cs->execute();
+        while($r=$cr->fetchArray(SQLITE3_ASSOC)){ $c=contact_row($r['id']); if($c)$contacts[]=$c; }
+        echo json_encode(['messages'=>$msgs,'contacts'=>$contacts]);
+        exit;
+    }
     if ($api === 'contacts_export') {
         $all=[]; $r=db()->query('SELECT id FROM contacts'); while($x=$r->fetchArray(SQLITE3_ASSOC)){ $c=contact_row($x['id']); if($c)$all[]=$c; }
         $fmt=strtolower((string)($_GET['fmt']??'vcf'));
@@ -462,7 +476,13 @@ $DIDS = dids();
  #lineBar{padding:10px 15px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;background:#0c1322}
  #lineBar label{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
  #lineSel{flex:1;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:13px}
+ #searchBar{padding:8px 12px;border-bottom:1px solid var(--line);display:flex;gap:6px;align-items:center;background:#0c1322}
+ #searchBar input{flex:1;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:9px 11px;font-size:14px}
+ #searchBar button{background:#1b2740;border:0;color:var(--txt);border-radius:8px;padding:8px 10px;cursor:pointer}
  #threads{flex:1;overflow-y:auto}
+ .sec{padding:9px 14px 4px;font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);background:#0c1322;position:sticky;top:0}
+ .snip{font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ mark{background:#fde68a;color:#111;border-radius:2px;padding:0 1px}
  .thread{padding:12px 15px;border-bottom:1px solid var(--line);cursor:pointer;display:flex;flex-direction:column;gap:3px}
  .thread:hover{background:#13203a}
  .thread.active{background:#17263f}
@@ -555,6 +575,10 @@ $DIDS = dids();
       } ?>
     </select>
   </div>
+  <div id="searchBar">
+    <input id="search" placeholder="🔍 Search people, numbers, messages…" autocomplete="off" autocapitalize="none">
+    <button id="searchClear" title="Clear" style="display:none">✕</button>
+  </div>
   <div id="threads"></div>
  </div>
  <div id="main">
@@ -615,6 +639,7 @@ const $ = s => document.querySelector(s);
 let current = null;        // {number, port}
 let lineFilter = DIDS.length ? DIDS[0].port : '*';  // selected line (port) or '*'
 let lastMaxId = 0;
+let searchActive = false;
 let CONTACTS = [];         // [{id,name,company,email,note,group,favorite,numbers:[{number,label}]}]
 let CGROUPS = [];
 let CMAP = {};             // normalized number -> display name
@@ -636,6 +661,7 @@ function esc(s){const d=document.createElement('div');d.textContent=s;return d.i
 function portLabel(p){const x=DIDS.find(d=>d.port===String(p));return x?x.label:('Port '+p);}
 
 async function loadThreads(){
+ if(searchActive) return;   // don't clobber search results
  const r=await fetch('?api=threads');if(r.status===401){location='?';return;}
  const j=await r.json();lastMaxId=Math.max(lastMaxId,j.maxid||0);
  const box=$('#threads');box.innerHTML='';
@@ -841,6 +867,49 @@ $('#cExpV').onclick=()=>window.open('?api=contacts_export&fmt=vcf','_blank');
 $('#cExpC').onclick=()=>window.open('?api=contacts_export&fmt=csv','_blank');
 $('#cImpBtn').onclick=()=>importContacts($('#cImpText').value);
 $('#cImpFile').addEventListener('change',function(){ const f=this.files[0]; if(!f) return; const rd=new FileReader(); rd.onload=()=>importContacts(String(rd.result)); rd.readAsText(f); });
+
+// ---- live search across conversations, message history, and contacts ----
+function escRe(s){return s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');}
+function hl(text,q){ let e=esc(text); if(q){ try{ e=e.replace(new RegExp('('+escRe(esc(q))+')','ig'),'<mark>$1</mark>'); }catch(_){} } return e; }
+let searchTimer=null;
+function onSearch(){
+ const q=$('#search').value.trim();
+ $('#searchClear').style.display=q?'block':'none';
+ clearTimeout(searchTimer);
+ if(!q){ searchActive=false; loadThreads(); return; }
+ searchActive=true;
+ searchTimer=setTimeout(()=>doSearch(q),160);
+}
+async function doSearch(q){
+ try{ const r=await fetch('?api=search&q='+encodeURIComponent(q)); if(!r.ok)return; renderSearch(q, await r.json()); }catch(e){}
+}
+function renderSearch(q,j){
+ const box=$('#threads'); box.innerHTML='';
+ if(j.contacts&&j.contacts.length){
+  const h=document.createElement('div'); h.className='sec'; h.textContent='Contacts'; box.appendChild(h);
+  for(const c of j.contacts){ const nm=c.name||c.company||'(no name)';
+   for(const n of (c.numbers||[])){
+    const d=document.createElement('div'); d.className='thread';
+    d.onclick=()=>{ const port=(lineFilter!=='*')?lineFilter:DIDS[0].port; openThread(n.number,port); };
+    d.innerHTML=`<div class="top"><span class="num">${hl(nm,q)} <span style="color:var(--mut);font-weight:400;font-size:12px">${hl(n.number,q)}</span></span></div><div class="snip">${esc(n.label||'')}${c.group?' · '+esc(c.group):''}</div>`;
+    box.appendChild(d);
+   }
+  }
+ }
+ const seen={}, groups=[];
+ for(const m of (j.messages||[])){ const k=m.port+'|'+m.number; if(!seen[k]){ seen[k]={number:m.number,port:m.port,snip:m.content,ts:m.ts,dir:m.dir}; groups.push(seen[k]); } }
+ if(groups.length){
+  const h=document.createElement('div'); h.className='sec'; h.textContent='Messages'; box.appendChild(h);
+  for(const g of groups){
+   const d=document.createElement('div'); d.className='thread'; d.onclick=()=>openThread(g.number,g.port);
+   d.innerHTML=`<div class="top"><span class="num">${hl(nameFor(g.number),q)}</span><span class="time">${fmt(g.ts)}</span></div><div class="snip">${g.dir==='out'?'You: ':''}${hl(g.snip,q)}</div>`;
+   box.appendChild(d);
+  }
+ }
+ if(!box.children.length){ box.innerHTML='<div class="empty" style="padding:30px">No matches for "'+esc(q)+'".</div>'; }
+}
+$('#search').addEventListener('input',onSearch);
+$('#searchClear').onclick=()=>{ $('#search').value=''; onSearch(); $('#search').focus(); };
 
 $('#backBtn').onclick=()=>{document.body.classList.remove('viewing');current=null;loadThreads();};
 $('#sendBtn').onclick=send;

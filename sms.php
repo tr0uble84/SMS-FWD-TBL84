@@ -478,6 +478,31 @@ if (isset($_GET['api'])) {
         $st=db()->prepare('UPDATE scheduled SET status="canceled" WHERE id=:id'); $st->bindValue(':id',(int)($_POST['id']??0),SQLITE3_INTEGER); $st->execute();
         echo json_encode(['ok'=>true]); exit;
     }
+    // ---- group / list send: one message to every contact in a list ----
+    if ($api === 'group_send' && $_SERVER['REQUEST_METHOD']==='POST') {
+        $group=trim((string)($_POST['group']??'')); $text=(string)($_POST['content']??'');
+        $port=(string)($_POST['port']??default_port()); if(!valid_port($port))$port=default_port();
+        if($group===''){ echo json_encode(['ok'=>false,'error'=>'pick a list']); exit; }
+        if($text===''){ echo json_encode(['ok'=>false,'error'=>'message required']); exit; }
+        // first (primary) number of each contact in the list, de-duplicated
+        $st=db()->prepare('SELECT id,name FROM contacts WHERE groupname=:g ORDER BY name COLLATE NOCASE');
+        $st->bindValue(':g',$group); $res=$st->execute();
+        $recips=[]; $seen=[];
+        while($c=$res->fetchArray(SQLITE3_ASSOC)){
+            $n=db()->prepare('SELECT number FROM contact_numbers WHERE contact_id=:c ORDER BY id LIMIT 1');
+            $n->bindValue(':c',$c['id'],SQLITE3_INTEGER); $nr=$n->execute()->fetchArray(SQLITE3_ASSOC);
+            if(!$nr) continue; $num=norm_number($nr['number']); if($num===''||isset($seen[$num])) continue;
+            $seen[$num]=1; $recips[]=$num;
+        }
+        if(!count($recips)){ echo json_encode(['ok'=>false,'error'=>'no numbers in this list']); exit; }
+        $sent=0; $failed=0;
+        foreach($recips as $num){
+            $err=null; $ok=tg_send($num,$text,$port,$err);
+            store_msg('out',$num,$text,$port,$ok?'sent':'failed');
+            if($ok)$sent++; else $failed++;
+        }
+        echo json_encode(['ok'=>true,'total'=>count($recips),'sent'=>$sent,'failed'=>$failed]); exit;
+    }
 
     http_response_code(400); echo json_encode(['error'=>'bad api']); exit;
 }
@@ -590,6 +615,21 @@ $DIDS = dids();
  #newCancel{background:#1b2740;color:var(--txt)}
  #newStart{background:var(--blue);color:#fff}
  #newNum,#newPick{margin-bottom:10px}
+ /* header contact button */
+ #conhead .chname{min-width:0}
+ .headbtn{margin-left:auto;flex:none;background:#1b2740;border:0;color:var(--txt);border-radius:9px;padding:8px 12px;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap}
+ .headbtn:hover{background:#243356}
+ /* group-send modal (reuses newModal look) */
+ #gsModal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:31}
+ #gsModal .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px;width:360px;max-width:92vw}
+ #gsModal h3{margin:0 0 16px;font-size:16px;display:flex;align-items:center;gap:8px}
+ #gsModal h3 .x{margin-left:auto;cursor:pointer;color:var(--mut);background:none;border:0;font-size:18px}
+ #gsModal label{display:block;font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em;margin:0 0 6px}
+ #gsModal select,#gsModal textarea{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font-size:14px;margin-bottom:12px}
+ #gsModal .gsmut{font-size:12px;color:var(--mut);margin:-4px 0 12px}
+ #gsModal .row{display:flex;gap:10px;justify-content:flex-end}
+ #gsModal .row button{padding:9px 16px;border:0;border-radius:9px;font-size:14px;font-weight:600;cursor:pointer}
+ #gsCancel{background:#1b2740;color:var(--txt)} #gsSend{background:var(--blue);color:#fff}
  /* contacts modal */
  #cModal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:30}
  #cModal .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;width:480px;max-width:94vw;max-height:88vh;display:flex;flex-direction:column}
@@ -657,7 +697,8 @@ $DIDS = dids();
   <div id="conv" style="display:none;flex:1;flex-direction:column;min-height:0">
    <div id="conhead"><button id="backBtn" style="display:none;background:#1b2740;border:0;color:#fff;border-radius:8px;padding:7px 10px;cursor:pointer">‹</button>
      <div class="av" id="convAv"></div>
-     <div><div class="num" id="convNum"></div><div class="sub" id="convSub"></div></div></div>
+     <div class="chname" id="convNameWrap"><div class="num" id="convNum"></div><div class="sub" id="convSub"></div></div>
+     <button id="convContactBtn" class="headbtn" title="Add or edit this contact">＋ Contact</button></div>
    <div id="msgs"></div>
    <div id="emojiPanel" class="pop"></div>
    <div id="tplPanel" class="pop"></div>
@@ -695,6 +736,7 @@ $DIDS = dids();
      </div>
      <div class="ctools2">
        <button id="cNewBtn" class="pri">＋ New contact</button>
+       <button id="cMsgList" title="Send a message to everyone in the selected list">✉ Message list</button>
        <button id="cExpV">⇩ vCard</button>
        <button id="cExpC">⇩ CSV</button>
      </div>
@@ -721,6 +763,15 @@ $DIDS = dids();
      </div>
    </div>
  </div></div>
+ <div id="gsModal"><div class="card">
+   <h3>✉ Message a list <button class="x" id="gsClose">✕</button></h3>
+   <label>List</label><select id="gsGroup"></select>
+   <div id="gsLineWrap"><label>From line</label><select id="gsLine"></select></div>
+   <div id="gsCount" class="gsmut"></div>
+   <label>Message</label><textarea id="gsText" placeholder="Type a message to send to everyone in this list…" rows="3"></textarea>
+   <div id="gsSeg" class="gsmut"></div>
+   <div class="row"><button id="gsCancel">Cancel</button><button id="gsSend" class="pri">Send to list</button></div>
+ </div></div>
 <script>
 const DIDS = <?php echo json_encode(array_values($DIDS)); ?>;
 const $ = s => document.querySelector(s);
@@ -735,6 +786,7 @@ let CMAP = {};             // normalized number -> display name
 function normNum(n){n=String(n==null?'':n).trim();const plus=n[0]==='+'?'+':'';return plus+n.replace(/[^0-9]/g,'');}
 function nameFor(num){const k=normNum(num);return (CMAP[k]&&CMAP[k].length)?CMAP[k]:(num||'(unknown)');}
 function hasName(num){const k=normNum(num);return !!(CMAP[k]&&CMAP[k].length);}
+function contactByNumber(num){const k=normNum(num);for(const c of CONTACTS){for(const n of (c.numbers||[]))if(normNum(n.number)===k)return c;}return null;}
 async function loadContacts(){
  try{const r=await fetch('?api=contacts');if(!r.ok)return;const j=await r.json();
   CONTACTS=j.contacts||[]; CGROUPS=j.groups||[]; CMAP={};
@@ -782,12 +834,17 @@ async function loadThreads(){
  }
 }
 
+function refreshConvHeader(){
+ if(!current)return;const num=current.number;
+ $('#convNum').textContent=nameFor(num);
+ $('#convSub').textContent=(hasName(num)?num+' · ':'')+'via '+portLabel(current.port);
+ const ca=$('#convAv');if(ca){ca.style.background=avColor(num);ca.textContent=(/^\+?[\d ()\-]+$/.test(nameFor(num)))?'#':initials(nameFor(num));}
+ const btn=$('#convContactBtn');if(btn)btn.textContent=hasName(num)?'✎ Contact':'＋ Contact';
+}
 async function openThread(num,port){
  current={number:num,port:String(port)};document.body.classList.add('viewing');
  $('#emptyPane').style.display='none';$('#conv').style.display='flex';
- $('#convNum').textContent=nameFor(num);
- $('#convSub').textContent=(hasName(num)?num+' · ':'')+'via '+portLabel(port);
- const ca=$('#convAv'); if(ca){ ca.style.background=avColor(num); ca.textContent=(/^\+?[\d ()\-]+$/.test(nameFor(num)))?'#':initials(nameFor(num)); }
+ refreshConvHeader();
  $('#backBtn').style.display=window.innerWidth<=720?'block':'none';
  const r=await fetch('?api=thread&number='+encodeURIComponent(num)+'&port='+encodeURIComponent(port));
  const j=await r.json();renderMsgs(j.messages);loadThreads();
@@ -929,8 +986,14 @@ function openEditor(c){
  const nb=$('#eNums'); nb.innerHTML='';
  const nums=(c&&c.numbers&&c.numbers.length)?c.numbers:[{number:'',label:'mobile'}];
  for(const n of nums) nb.appendChild(numRow(n.number,n.label));
- $('#eDelete').style.display=c?'block':'none';
+ $('#eDelete').style.display=editId?'block':'none';
  showEdit(); setTimeout(()=>$('#eName').focus(),50);
+}
+// open the contacts editor for a given number (from the conversation header)
+function openContactForNumber(num){
+ $('#cModal').style.display='flex';
+ loadContacts().then(()=>{ renderGroups(); const c=contactByNumber(num);
+   if(c) openEditor(c); else openEditor({id:0,numbers:[{number:num,label:'mobile'}]}); });
 }
 async function saveEditor(){
  const numbers=[...$('#eNums').querySelectorAll('.numrow')].map(r=>({number:r.querySelector('.nnum').value,label:r.querySelector('.nlabel').value})).filter(n=>n.number.trim());
@@ -942,12 +1005,12 @@ async function saveEditor(){
  fd.append('numbers',JSON.stringify(numbers));
  const r=await fetch('?api=contact_save',{method:'POST',body:fd}); const j=await r.json();
  if(!j.ok){ toast(j.error||'Could not save'); return; }
- await loadContacts(); renderGroups(); renderContacts(); showList(); loadThreads();
+ await loadContacts(); renderGroups(); renderContacts(); showList(); loadThreads(); refreshConvHeader();
 }
 async function deleteEditor(){
  if(!editId) return showList();
  const fd=new FormData(); fd.append('id',editId); await fetch('?api=contact_delete',{method:'POST',body:fd});
- await loadContacts(); renderGroups(); renderContacts(); showList(); loadThreads();
+ await loadContacts(); renderGroups(); renderContacts(); showList(); loadThreads(); refreshConvHeader();
 }
 async function importContacts(text){
  if(!text.trim()){ toast('Nothing to import'); return; }
@@ -957,7 +1020,45 @@ async function importContacts(text){
  $('#cImpText').value=''; await loadContacts(); renderGroups(); renderContacts(); loadThreads();
 }
 $('#contactsBtn').onclick=openContacts;
+$('#convContactBtn').onclick=()=>{ if(current) openContactForNumber(current.number); };
 $('#cClose').onclick=closeContacts;
+
+// ---- send a message to a whole list ----
+function gsCountFor(group){let n=0;for(const c of CONTACTS){if(c.group===group&&c.numbers&&c.numbers.length)n++;}return n;}
+function updateGsCount(){const g=$('#gsGroup').value;const n=gsCountFor(g);$('#gsCount').textContent=n+' contact'+(n===1?'':'s')+' in “'+g+'”';$('#gsSend').textContent=n?('Send to '+n):'Send to list';}
+function updateGsSeg(){const t=$('#gsText').value;const c=smsCount(t);$('#gsSeg').textContent=t?(c.len+' chars · '+c.seg+' SMS each'+(c.ucs?' (unicode)':'')):'';}
+function openGroupSend(){
+ if(!CGROUPS.length){toast('No lists yet — set a Group on a contact first');return;}
+ const gsel=$('#gsGroup');gsel.innerHTML='';
+ for(const g of CGROUPS){const o=document.createElement('option');o.value=g;o.textContent=g;gsel.appendChild(o);}
+ if($('#cGroup').value)gsel.value=$('#cGroup').value;
+ const ls=$('#gsLine');ls.innerHTML='';
+ for(const d of DIDS){const o=document.createElement('option');o.value=d.port;o.textContent=d.label+(d.number?(' ('+d.number+')'):'');ls.appendChild(o);}
+ ls.value=(lineFilter!=='*')?lineFilter:DIDS[0].port;
+ $('#gsLineWrap').style.display=DIDS.length>1?'block':'none';
+ $('#gsText').value='';updateGsCount();updateGsSeg();
+ $('#gsModal').style.display='flex';setTimeout(()=>$('#gsText').focus(),50);
+}
+async function doGroupSend(){
+ const g=$('#gsGroup').value,text=$('#gsText').value.trim();
+ if(!g){toast('Pick a list');return;} if(!text){$('#gsText').focus();return;}
+ const n=gsCountFor(g); if(!n){toast('No contacts in this list');return;}
+ $('#gsSend').disabled=true;
+ const fd=new FormData();fd.append('group',g);fd.append('content',applySig(text));fd.append('port',$('#gsLine').value||DIDS[0].port);
+ try{
+  const r=await fetch('?api=group_send',{method:'POST',body:fd});const j=await r.json();
+  if(!j.ok){toast(j.error||'Could not send');}
+  else{toast('Sent to '+j.sent+'/'+j.total+(j.failed?(' · '+j.failed+' failed'):''));$('#gsModal').style.display='none';loadThreads();}
+ }catch(e){toast('Network error');}
+ $('#gsSend').disabled=false;
+}
+$('#cMsgList').onclick=openGroupSend;
+$('#gsGroup').onchange=updateGsCount;
+$('#gsText').addEventListener('input',updateGsSeg);
+$('#gsClose').onclick=()=>$('#gsModal').style.display='none';
+$('#gsCancel').onclick=()=>$('#gsModal').style.display='none';
+$('#gsSend').onclick=doGroupSend;
+$('#gsModal').addEventListener('click',e=>{if(e.target===$('#gsModal'))$('#gsModal').style.display='none';});
 $('#cModal').addEventListener('click',e=>{ if(e.target===$('#cModal')) closeContacts(); });
 $('#cSearch').addEventListener('input',renderContacts);
 $('#cGroup').addEventListener('change',renderContacts);

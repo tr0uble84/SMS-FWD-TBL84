@@ -124,8 +124,98 @@ function db() {
         $db->exec('CREATE TABLE IF NOT EXISTS scheduled(id INTEGER PRIMARY KEY AUTOINCREMENT,
             number TEXT NOT NULL, content TEXT NOT NULL, port TEXT NOT NULL DEFAULT "",
             send_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT "pending", created_at INTEGER NOT NULL DEFAULT 0)');
+        // automation rules for inbound SMS + key/value settings (SMTP, etc.)
+        $db->exec('CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL DEFAULT "", enabled INTEGER NOT NULL DEFAULT 1,
+            port TEXT NOT NULL DEFAULT "", match_type TEXT NOT NULL DEFAULT "all",
+            match_value TEXT NOT NULL DEFAULT "", action TEXT NOT NULL DEFAULT "email",
+            target TEXT NOT NULL DEFAULT "", created_at INTEGER NOT NULL DEFAULT 0)');
+        $db->exec('CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL DEFAULT "")');
     }
     return $db;
+}
+
+/* --------------------------------------------------- settings (k/v) ---- */
+function setting($k, $def = '') {
+    $st = db()->prepare('SELECT v FROM settings WHERE k=:k'); $st->bindValue(':k', $k);
+    $r = $st->execute()->fetchArray(SQLITE3_ASSOC);
+    return $r ? $r['v'] : $def;
+}
+function setting_put($k, $v) {
+    $st = db()->prepare('INSERT INTO settings(k,v) VALUES(:k,:v) ON CONFLICT(k) DO UPDATE SET v=:v');
+    $st->bindValue(':k', $k); $st->bindValue(':v', (string)$v); $st->execute();
+}
+
+/* --------------------------------------------------- minimal SMTP ------ */
+/* Dependency-free SMTP over fsockopen. secure: "ssl" (implicit 465),
+   "tls" (STARTTLS, usually 587), or "none". Returns true/false, sets $err. */
+function smtp_send($to, $subject, $body, &$err = null) {
+    $host = trim(setting('smtp_host')); $port = (int)(setting('smtp_port') ?: 587);
+    $user = setting('smtp_user'); $pass = setting('smtp_pass');
+    $secure = setting('smtp_secure', 'tls');
+    $from = trim(setting('smtp_from') ?: $user); $fromName = setting('smtp_from_name', 'SMS Portal');
+    if ($host === '' || $from === '') { $err = 'SMTP not configured'; return false; }
+
+    $transport = ($secure === 'ssl') ? "ssl://$host" : $host;
+    $fp = @fsockopen($transport, $port, $errno, $errstr, 15);
+    if (!$fp) { $err = "connect: $errstr"; return false; }
+    stream_set_timeout($fp, 15);
+    $read = function() use ($fp) { $d=''; while(($line=fgets($fp,515))!==false){ $d.=$line; if(isset($line[3])&&$line[3]===' ')break; } return $d; };
+    $cmd  = function($c) use ($fp, $read) { fwrite($fp, $c."\r\n"); return $read(); };
+    $expect = function($resp,$codes,&$err){ $code=(int)substr($resp,0,3); if(!in_array($code,$codes,true)){ $err='SMTP: '.trim($resp); return false;} return true; };
+
+    $r = $read(); if (!$expect($r,[220],$err)) { fclose($fp); return false; }
+    $ehlo = 'EHLO '.(gethostname()?:'localhost');
+    $r = $cmd($ehlo); if (!$expect($r,[250],$err)) { fclose($fp); return false; }
+    if ($secure === 'tls') {
+        $r = $cmd('STARTTLS'); if (!$expect($r,[220],$err)) { fclose($fp); return false; }
+        if (!@stream_socket_enable_crypto($fp, true, STREAM_CRYPTO_METHOD_TLS_CLIENT|STREAM_CRYPTO_METHOD_TLSv1_1_CLIENT|STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT)) { $err='STARTTLS failed'; fclose($fp); return false; }
+        $r = $cmd($ehlo); if (!$expect($r,[250],$err)) { fclose($fp); return false; }
+    }
+    if ($user !== '') {
+        $r = $cmd('AUTH LOGIN'); if (!$expect($r,[334],$err)) { fclose($fp); return false; }
+        $r = $cmd(base64_encode($user)); if (!$expect($r,[334],$err)) { fclose($fp); return false; }
+        $r = $cmd(base64_encode($pass)); if (!$expect($r,[235],$err)) { fclose($fp); return false; }
+    }
+    $r = $cmd('MAIL FROM:<'.$from.'>'); if (!$expect($r,[250],$err)) { fclose($fp); return false; }
+    $r = $cmd('RCPT TO:<'.$to.'>');     if (!$expect($r,[250,251],$err)) { fclose($fp); return false; }
+    $r = $cmd('DATA');                  if (!$expect($r,[354],$err)) { fclose($fp); return false; }
+    $headers  = 'From: '.mb_encode_mimeheader($fromName).' <'.$from.">\r\n";
+    $headers .= 'To: <'.$to.">\r\n";
+    $headers .= 'Subject: '.mb_encode_mimeheader($subject)."\r\n";
+    $headers .= "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n";
+    $headers .= 'Date: '.date('r')."\r\n";
+    $data = str_replace("\n.", "\n..", str_replace("\r\n", "\n", $body));
+    $data = str_replace("\n", "\r\n", $data);
+    $r = $cmd($headers."\r\n".$data."\r\n."); if (!$expect($r,[250],$err)) { fclose($fp); return false; }
+    $cmd('QUIT'); fclose($fp);
+    return true;
+}
+
+/* ------------------------------------------- apply inbound rules ------- */
+function apply_rules($number, $content, $port) {
+    $port = (string)$port;
+    $res = db()->query('SELECT * FROM rules WHERE enabled=1 ORDER BY id');
+    while ($rule = $res->fetchArray(SQLITE3_ASSOC)) {
+        if ($rule['port'] !== '' && (string)$rule['port'] !== $port) continue;
+        $mt = $rule['match_type']; $mv = (string)$rule['match_value'];
+        $ok = false;
+        if ($mt === 'all') $ok = true;
+        elseif ($mt === 'from') $ok = ($mv !== '' && strpos(norm_number($number), norm_number($mv)) !== false);
+        elseif ($mt === 'contains') $ok = ($mv !== '' && mb_stripos($content, $mv) !== false);
+        elseif ($mt === 'starts') $ok = ($mv !== '' && mb_stripos($content, $mv) === 0);
+        if (!$ok) continue;
+
+        $line = port_label($port);
+        if ($rule['action'] === 'email' && trim($rule['target']) !== '') {
+            $subj = 'SMS from '.$number.' ('.$line.')';
+            $body = "From: $number\nLine: $line\nTime: ".date('r')."\n\n".$content;
+            $e = null; smtp_send(trim($rule['target']), $subj, $body, $e);
+        } elseif ($rule['action'] === 'forward' && trim($rule['target']) !== '') {
+            $fwd = 'Fwd from '.$number.': '.$content;
+            $e = null; tg_send(trim($rule['target']), $fwd, $port, $e);
+        }
+    }
 }
 
 /* Assemble a contact with its numbers from a row id. */
@@ -259,6 +349,9 @@ if (isset($_GET['webhook'])) {
     $port = $_REQUEST['port'] ?? $_REQUEST['slot'] ?? $_REQUEST['gsm'] ?? $_REQUEST['sim'] ?? $_REQUEST['trunk'] ?? '';
     if ($src === '' && $msg === '') { echo 'ok (no data)'; exit; }
     store_msg('in', $src, $msg, $port);
+    // fire any matching automation rules (forward to email / another number)
+    $rp = ($port === '') ? default_port() : $port;
+    @apply_rules($src, (string)$msg, $rp);
     echo 'ok';
     exit;
 }
@@ -478,6 +571,69 @@ if (isset($_GET['api'])) {
         $st=db()->prepare('UPDATE scheduled SET status="canceled" WHERE id=:id'); $st->bindValue(':id',(int)($_POST['id']??0),SQLITE3_INTEGER); $st->execute();
         echo json_encode(['ok'=>true]); exit;
     }
+    // ---- automation rules ----
+    if ($api === 'rules') {
+        $rows=[]; $res=db()->query('SELECT id,name,enabled,port,match_type,match_value,action,target FROM rules ORDER BY id');
+        while($r=$res->fetchArray(SQLITE3_ASSOC)){ $r['enabled']=(int)$r['enabled']; $rows[]=$r; }
+        echo json_encode(['rules'=>$rows]); exit;
+    }
+    if ($api === 'rule_save' && $_SERVER['REQUEST_METHOD']==='POST') {
+        $id=(int)($_POST['id']??0);
+        $name=trim((string)($_POST['name']??''));
+        $enabled=empty($_POST['enabled'])?0:1;
+        $port=(string)($_POST['port']??''); if($port!=='' && !valid_port($port))$port='';
+        $mt=(string)($_POST['match_type']??'all'); if(!in_array($mt,['all','from','contains','starts'],true))$mt='all';
+        $mv=trim((string)($_POST['match_value']??''));
+        $action=(string)($_POST['action']??'email'); if(!in_array($action,['email','forward'],true))$action='email';
+        $target=trim((string)($_POST['target']??''));
+        if($target===''){ echo json_encode(['ok'=>false,'error'=>($action==='email'?'email address required':'phone number required')]); exit; }
+        if($action==='email' && !filter_var($target,FILTER_VALIDATE_EMAIL)){ echo json_encode(['ok'=>false,'error'=>'invalid email address']); exit; }
+        if($name===''){ $name=($action==='email'?'Email ':'Forward ').$target; }
+        if($id>0){
+            $st=db()->prepare('UPDATE rules SET name=:na,enabled=:en,port=:po,match_type=:mt,match_value=:mv,action=:ac,target=:tg WHERE id=:id');
+            $st->bindValue(':id',$id,SQLITE3_INTEGER);
+        } else {
+            $st=db()->prepare('INSERT INTO rules(name,enabled,port,match_type,match_value,action,target,created_at) VALUES(:na,:en,:po,:mt,:mv,:ac,:tg,'.time().')');
+        }
+        $st->bindValue(':na',$name);$st->bindValue(':en',$enabled,SQLITE3_INTEGER);$st->bindValue(':po',$port);
+        $st->bindValue(':mt',$mt);$st->bindValue(':mv',$mv);$st->bindValue(':ac',$action);$st->bindValue(':tg',$target);
+        $st->execute(); echo json_encode(['ok'=>true]); exit;
+    }
+    if ($api === 'rule_delete' && $_SERVER['REQUEST_METHOD']==='POST') {
+        $st=db()->prepare('DELETE FROM rules WHERE id=:id'); $st->bindValue(':id',(int)($_POST['id']??0),SQLITE3_INTEGER); $st->execute();
+        echo json_encode(['ok'=>true]); exit;
+    }
+    if ($api === 'rule_toggle' && $_SERVER['REQUEST_METHOD']==='POST') {
+        $st=db()->prepare('UPDATE rules SET enabled=1-enabled WHERE id=:id'); $st->bindValue(':id',(int)($_POST['id']??0),SQLITE3_INTEGER); $st->execute();
+        echo json_encode(['ok'=>true]); exit;
+    }
+    // ---- SMTP / settings ----
+    if ($api === 'settings_get') {
+        echo json_encode(['settings'=>[
+            'smtp_host'=>setting('smtp_host'),'smtp_port'=>setting('smtp_port','587'),
+            'smtp_secure'=>setting('smtp_secure','tls'),'smtp_user'=>setting('smtp_user'),
+            'smtp_from'=>setting('smtp_from'),'smtp_from_name'=>setting('smtp_from_name','SMS Portal'),
+            'has_pass'=>setting('smtp_pass')!==''?1:0,
+        ]]); exit;
+    }
+    if ($api === 'settings_save' && $_SERVER['REQUEST_METHOD']==='POST') {
+        setting_put('smtp_host',trim((string)($_POST['smtp_host']??'')));
+        setting_put('smtp_port',(string)((int)($_POST['smtp_port']??587)?:587));
+        $sec=(string)($_POST['smtp_secure']??'tls'); if(!in_array($sec,['none','tls','ssl'],true))$sec='tls';
+        setting_put('smtp_secure',$sec);
+        setting_put('smtp_user',trim((string)($_POST['smtp_user']??'')));
+        setting_put('smtp_from',trim((string)($_POST['smtp_from']??'')));
+        setting_put('smtp_from_name',trim((string)($_POST['smtp_from_name']??'SMS Portal')));
+        // only overwrite the password when a new one is supplied
+        if(isset($_POST['smtp_pass']) && $_POST['smtp_pass']!=='') setting_put('smtp_pass',(string)$_POST['smtp_pass']);
+        if(isset($_POST['clear_pass']) && $_POST['clear_pass']==='1') setting_put('smtp_pass','');
+        echo json_encode(['ok'=>true]); exit;
+    }
+    if ($api === 'smtp_test' && $_SERVER['REQUEST_METHOD']==='POST') {
+        $to=trim((string)($_POST['to']??'')); if(!filter_var($to,FILTER_VALIDATE_EMAIL)){ echo json_encode(['ok'=>false,'error'=>'enter a valid test address']); exit; }
+        $e=null; $ok=smtp_send($to,'SMS Portal test email',"This is a test from your SMS Portal.\nSMTP settings are working.",$e);
+        echo json_encode($ok?['ok'=>true]:['ok'=>false,'error'=>$e?:'send failed']); exit;
+    }
     // ---- group / list send: one message to every contact in a list ----
     if ($api === 'group_send' && $_SERVER['REQUEST_METHOD']==='POST') {
         $group=trim((string)($_POST['group']??'')); $text=(string)($_POST['content']??'');
@@ -630,6 +786,29 @@ $DIDS = dids();
  #gsModal .row{display:flex;gap:10px;justify-content:flex-end}
  #gsModal .row button{padding:9px 16px;border:0;border-radius:9px;font-size:14px;font-weight:600;cursor:pointer}
  #gsCancel{background:#1b2740;color:var(--txt)} #gsSend{background:var(--blue);color:#fff}
+ /* rules & settings modal */
+ #rModal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:31}
+ #rModal .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;width:470px;max-width:94vw;max-height:88vh;display:flex;flex-direction:column;overflow-y:auto}
+ #rModal h3{margin:0 0 12px;font-size:16px;display:flex;align-items:center;gap:8px}
+ #rModal h3 .x{margin-left:auto;cursor:pointer;color:var(--mut);background:none;border:0;font-size:18px}
+ #rModal label{display:block;font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em;margin:10px 0 6px}
+ #rModal input,#rModal select{width:100%;box-sizing:border-box;padding:9px 11px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font-size:14px}
+ #rModal .chk{display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;font-size:13px;color:var(--txt)}
+ #rModal .chk input{width:auto}
+ .rtabs{display:flex;gap:6px;margin-bottom:12px}
+ .rtab{flex:1;background:#1b2740;border:0;color:var(--mut);border-radius:9px;padding:9px;font-size:13px;font-weight:600;cursor:pointer}
+ .rtab.on{background:var(--blue);color:#fff}
+ .rmut{font-size:12px;color:var(--mut);margin:0 0 12px;line-height:1.5}
+ .rcond{display:flex;gap:8px} .rcond select{flex:1} .rcond input{flex:1}
+ .srow{display:flex;gap:10px} .srow>div{flex:1}
+ #rModal .erow{display:flex;gap:10px;justify-content:flex-end;margin-top:16px}
+ #rModal .erow button{padding:9px 14px;border:0;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer;background:#1b2740;color:var(--txt)}
+ #rModal .erow button.pri{background:var(--blue);color:#fff} #rModal .erow button.del{background:#7f1d1d;color:#fff}
+ .rrow{display:flex;gap:10px;align-items:center;padding:10px 2px;border-bottom:1px solid var(--line)}
+ .rrow .rinfo{flex:1;min-width:0} .rrow .rn{font-weight:600;font-size:14px} .rrow .rd{font-size:12px;color:var(--mut);margin-top:2px}
+ .rrow .rtog{width:38px;height:22px;border-radius:11px;border:0;cursor:pointer;background:#39415a;position:relative;flex:none}
+ .rrow .rtog.on{background:var(--blue)} .rrow .rtog::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:left .15s} .rrow .rtog.on::after{left:18px}
+ .rrow .redit{background:#1b2740;border:0;color:var(--txt);border-radius:7px;padding:6px 10px;font-size:12px;cursor:pointer;flex:none}
  /* contacts modal */
  #cModal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:30}
  #cModal .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;width:480px;max-width:94vw;max-height:88vh;display:flex;flex-direction:column}
@@ -676,7 +855,7 @@ $DIDS = dids();
  }
 </style></head><body>
  <div id="side">
-  <header><b>📱 SMS Portal <span id="live" title="Live — updates automatically"></span></b><button id="contactsBtn" title="Contacts">👤</button><button id="newBtn" title="New message">✎ New</button><a href="?logout=1" title="Sign out">⎋</a></header>
+  <header><b>📱 SMS Portal <span id="live" title="Live — updates automatically"></span></b><button id="contactsBtn" title="Contacts">👤</button><button id="rulesBtn" title="Rules &amp; settings">⚙</button><button id="newBtn" title="New message">✎ New</button><a href="?logout=1" title="Sign out">⎋</a></header>
   <div id="lineBar"><label>Line</label>
     <select id="lineSel">
       <option value="*">All lines</option>
@@ -771,6 +950,47 @@ $DIDS = dids();
    <label>Message</label><textarea id="gsText" placeholder="Type a message to send to everyone in this list…" rows="3"></textarea>
    <div id="gsSeg" class="gsmut"></div>
    <div class="row"><button id="gsCancel">Cancel</button><button id="gsSend" class="pri">Send to list</button></div>
+ </div></div>
+ <div id="rModal"><div class="card">
+   <h3>⚙ Rules &amp; Settings <button class="x" id="rClose">✕</button></h3>
+   <div class="rtabs"><button class="rtab on" data-tab="rules">Rules</button><button class="rtab" data-tab="smtp">Email (SMTP)</button></div>
+
+   <div id="rTabRules">
+     <p class="rmut">When a text comes in, matching rules run automatically — forward it to an email or to another number.</p>
+     <div id="rList"></div>
+     <button id="rNewBtn" class="pri" style="margin-top:10px">＋ New rule</button>
+     <div id="rEdit" style="display:none;margin-top:12px;border-top:1px solid var(--line);padding-top:14px">
+       <label>Rule name</label><input id="rName" placeholder="e.g. Forward bank codes to email">
+       <label>On line</label><select id="rPort"></select>
+       <label>When an inbound text…</label>
+       <div class="rcond">
+         <select id="rMatch"><option value="all">matches any message</option><option value="from">is from a number</option><option value="contains">contains text</option><option value="starts">starts with text</option></select>
+         <input id="rValue" placeholder="value" style="display:none">
+       </div>
+       <label>Then</label>
+       <div class="rcond">
+         <select id="rAction"><option value="email">Forward to email</option><option value="forward">Forward to another number</option></select>
+         <input id="rTarget" placeholder="name@example.com">
+       </div>
+       <label class="chk"><input type="checkbox" id="rEnabled" checked> Enabled</label>
+       <div class="erow"><button id="rDelete" class="del" style="margin-right:auto;display:none">Delete</button><button id="rCancel">Cancel</button><button id="rSave" class="pri">Save rule</button></div>
+     </div>
+   </div>
+
+   <div id="rTabSmtp" style="display:none">
+     <p class="rmut">Outgoing mail server used by “Forward to email” rules.</p>
+     <label>SMTP host</label><input id="smHost" placeholder="smtp.gmail.com">
+     <div class="srow"><div><label>Port</label><input id="smPort" inputmode="numeric" placeholder="587"></div>
+       <div><label>Security</label><select id="smSecure"><option value="tls">STARTTLS (587)</option><option value="ssl">SSL/TLS (465)</option><option value="none">None</option></select></div></div>
+     <label>Username</label><input id="smUser" placeholder="you@example.com" autocomplete="off">
+     <label>Password</label><input id="smPass" type="password" placeholder="••••••••" autocomplete="new-password">
+     <label>From address</label><input id="smFrom" placeholder="you@example.com">
+     <label>From name</label><input id="smFromName" placeholder="SMS Portal">
+     <div class="erow" style="flex-wrap:wrap;gap:8px">
+       <input id="smTestTo" placeholder="send test to…" style="flex:1;min-width:150px;margin:0">
+       <button id="smTest">Send test</button><button id="smSave" class="pri">Save settings</button>
+     </div>
+   </div>
  </div></div>
 <script>
 const DIDS = <?php echo json_encode(array_values($DIDS)); ?>;
@@ -1059,6 +1279,115 @@ $('#gsClose').onclick=()=>$('#gsModal').style.display='none';
 $('#gsCancel').onclick=()=>$('#gsModal').style.display='none';
 $('#gsSend').onclick=doGroupSend;
 $('#gsModal').addEventListener('click',e=>{if(e.target===$('#gsModal'))$('#gsModal').style.display='none';});
+
+// ---- rules & settings ----
+let RULES=[]; let rEditId=0;
+function openRules(){ $('#rModal').style.display='flex'; rTab('rules'); $('#rEdit').style.display='none'; loadRules(); loadSettings(); }
+function closeRules(){ $('#rModal').style.display='none'; }
+function rTab(t){
+ for(const b of document.querySelectorAll('.rtab')) b.classList.toggle('on',b.dataset.tab===t);
+ $('#rTabRules').style.display=t==='rules'?'block':'none';
+ $('#rTabSmtp').style.display=t==='smtp'?'block':'none';
+}
+function matchDesc(r){
+ if(r.match_type==='from') return 'from '+r.match_value;
+ if(r.match_type==='contains') return 'contains “'+r.match_value+'”';
+ if(r.match_type==='starts') return 'starts with “'+r.match_value+'”';
+ return 'any message';
+}
+function ruleDesc(r){
+ const on=r.port?(' on '+portLabel(r.port)):'';
+ const act=r.action==='email'?('→ email '+r.target):('→ forward to '+r.target);
+ return 'If '+matchDesc(r)+on+' '+act;
+}
+async function loadRules(){
+ try{const r=await fetch('?api=rules');const j=await r.json();RULES=j.rules||[];}catch(_){RULES=[];}
+ const box=$('#rList'); box.innerHTML='';
+ if(!RULES.length){ box.innerHTML='<div class="rmut">No rules yet.</div>'; return; }
+ for(const ru of RULES){
+  const row=document.createElement('div'); row.className='rrow';
+  const tog=document.createElement('button'); tog.className='rtog'+(ru.enabled?' on':''); tog.title=ru.enabled?'Enabled':'Disabled';
+  tog.onclick=async()=>{ const fd=new FormData();fd.append('id',ru.id);await fetch('?api=rule_toggle',{method:'POST',body:fd});loadRules(); };
+  const info=document.createElement('div'); info.className='rinfo';
+  info.innerHTML=`<div class="rn">${esc(ru.name)}</div><div class="rd">${esc(ruleDesc(ru))}</div>`;
+  const ed=document.createElement('button'); ed.className='redit'; ed.textContent='Edit'; ed.onclick=()=>openRuleEditor(ru);
+  row.appendChild(tog); row.appendChild(info); row.appendChild(ed); box.appendChild(row);
+ }
+}
+function fillRPort(sel,val){ sel.innerHTML='<option value="">Any line</option>'; for(const d of DIDS){const o=document.createElement('option');o.value=d.port;o.textContent=d.label+(d.number?(' ('+d.number+')'):'');sel.appendChild(o);} sel.value=val||''; }
+function syncRuleFields(){
+ $('#rValue').style.display=($('#rMatch').value==='all')?'none':'block';
+ if($('#rMatch').value==='from')$('#rValue').placeholder='+9689…';
+ else $('#rValue').placeholder='text to match';
+ $('#rTarget').placeholder=($('#rAction').value==='email')?'name@example.com':'+1555…';
+}
+function openRuleEditor(ru){
+ rEditId=ru?ru.id:0;
+ $('#rName').value=ru?.name||'';
+ fillRPort($('#rPort'),ru?.port||'');
+ $('#rMatch').value=ru?.match_type||'all';
+ $('#rValue').value=ru?.match_value||'';
+ $('#rAction').value=ru?.action||'email';
+ $('#rTarget').value=ru?.target||'';
+ $('#rEnabled').checked=ru?!!ru.enabled:true;
+ $('#rDelete').style.display=rEditId?'block':'none';
+ syncRuleFields();
+ $('#rEdit').style.display='block';
+ $('#rEdit').scrollIntoView({block:'nearest'});
+}
+async function saveRule(){
+ const action=$('#rAction').value, target=$('#rTarget').value.trim();
+ if(!target){ $('#rTarget').focus(); toast(action==='email'?'Enter an email':'Enter a number'); return; }
+ const fd=new FormData();
+ if(rEditId)fd.append('id',rEditId);
+ fd.append('name',$('#rName').value.trim());
+ if($('#rEnabled').checked)fd.append('enabled','1');
+ fd.append('port',$('#rPort').value);
+ fd.append('match_type',$('#rMatch').value);
+ fd.append('match_value',$('#rValue').value.trim());
+ fd.append('action',action); fd.append('target',target);
+ const r=await fetch('?api=rule_save',{method:'POST',body:fd}); const j=await r.json();
+ if(!j.ok){ toast(j.error||'Could not save'); return; }
+ $('#rEdit').style.display='none'; toast('Rule saved'); loadRules();
+}
+async function deleteRule(){
+ if(!rEditId){ $('#rEdit').style.display='none'; return; }
+ const fd=new FormData(); fd.append('id',rEditId); await fetch('?api=rule_delete',{method:'POST',body:fd});
+ $('#rEdit').style.display='none'; toast('Rule deleted'); loadRules();
+}
+async function loadSettings(){
+ try{const r=await fetch('?api=settings_get');const j=await r.json();const s=j.settings||{};
+  $('#smHost').value=s.smtp_host||''; $('#smPort').value=s.smtp_port||'587'; $('#smSecure').value=s.smtp_secure||'tls';
+  $('#smUser').value=s.smtp_user||''; $('#smFrom').value=s.smtp_from||''; $('#smFromName').value=s.smtp_from_name||'SMS Portal';
+  $('#smPass').value=''; $('#smPass').placeholder=s.has_pass?'•••••••• (saved)':'password';
+ }catch(_){}
+}
+async function saveSettings(){
+ const fd=new FormData();
+ for(const [id,k] of [['smHost','smtp_host'],['smPort','smtp_port'],['smSecure','smtp_secure'],['smUser','smtp_user'],['smFrom','smtp_from'],['smFromName','smtp_from_name']]) fd.append(k,$('#'+id).value.trim());
+ if($('#smPass').value!=='')fd.append('smtp_pass',$('#smPass').value);
+ const r=await fetch('?api=settings_save',{method:'POST',body:fd}); const j=await r.json();
+ if(j.ok){ toast('Settings saved'); loadSettings(); } else toast('Could not save');
+}
+async function testSmtp(){
+ const to=$('#smTestTo').value.trim(); if(!to){ $('#smTestTo').focus(); return; }
+ toast('Saving & sending test…'); await saveSettings();
+ const fd=new FormData(); fd.append('to',to);
+ const r=await fetch('?api=smtp_test',{method:'POST',body:fd}); const j=await r.json();
+ toast(j.ok?('Test email sent to '+to):('Test failed: '+(j.error||'error')));
+}
+$('#rulesBtn').onclick=openRules;
+$('#rClose').onclick=closeRules;
+$('#rModal').addEventListener('click',e=>{ if(e.target===$('#rModal')) closeRules(); });
+for(const b of document.querySelectorAll('.rtab')) b.onclick=()=>rTab(b.dataset.tab);
+$('#rNewBtn').onclick=()=>openRuleEditor(null);
+$('#rMatch').onchange=syncRuleFields;
+$('#rAction').onchange=syncRuleFields;
+$('#rCancel').onclick=()=>{ $('#rEdit').style.display='none'; };
+$('#rSave').onclick=saveRule;
+$('#rDelete').onclick=deleteRule;
+$('#smSave').onclick=saveSettings;
+$('#smTest').onclick=testSmtp;
 $('#cModal').addEventListener('click',e=>{ if(e.target===$('#cModal')) closeContacts(); });
 $('#cSearch').addEventListener('input',renderContacts);
 $('#cGroup').addEventListener('change',renderContacts);

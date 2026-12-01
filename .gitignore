@@ -4,3 +4,9 @@ sms.db
 sms.db-wal
 sms.db-shm
 *.log
+
+# stray Laravel artifacts (not part of this branch)
+vendor/
+bootstrap/
+composer.lock
+composer.json

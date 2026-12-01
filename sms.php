@@ -119,6 +119,11 @@ function db() {
             number TEXT NOT NULL, label TEXT NOT NULL DEFAULT "mobile")');
         $db->exec('CREATE INDEX IF NOT EXISTS idx_cn_number ON contact_numbers(number)');
         $db->exec('CREATE INDEX IF NOT EXISTS idx_cn_contact ON contact_numbers(contact_id)');
+        // canned templates + scheduled sends
+        $db->exec('CREATE TABLE IF NOT EXISTS templates(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0)');
+        $db->exec('CREATE TABLE IF NOT EXISTS scheduled(id INTEGER PRIMARY KEY AUTOINCREMENT,
+            number TEXT NOT NULL, content TEXT NOT NULL, port TEXT NOT NULL DEFAULT "",
+            send_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT "pending", created_at INTEGER NOT NULL DEFAULT 0)');
     }
     return $db;
 }
@@ -436,6 +441,44 @@ if (isset($_GET['api'])) {
         exit;
     }
 
+    /* ---- Templates (canned replies) ---- */
+    if ($api === 'templates') {
+        $rows=[]; $res=db()->query('SELECT id,text FROM templates ORDER BY id DESC');
+        while($r=$res->fetchArray(SQLITE3_ASSOC))$rows[]=['id'=>(int)$r['id'],'text'=>$r['text']];
+        echo json_encode(['templates'=>$rows]); exit;
+    }
+    if ($api === 'template_save' && $_SERVER['REQUEST_METHOD']==='POST') {
+        $id=(int)($_POST['id']??0); $text=trim((string)($_POST['text']??''));
+        if($text===''){ echo json_encode(['ok'=>false,'error'=>'empty']); exit; }
+        if($id>0){ $st=db()->prepare('UPDATE templates SET text=:t WHERE id=:id'); $st->bindValue(':t',$text); $st->bindValue(':id',$id,SQLITE3_INTEGER); }
+        else{ $st=db()->prepare('INSERT INTO templates(text,created_at) VALUES(:t,'.time().')'); $st->bindValue(':t',$text); }
+        $st->execute(); echo json_encode(['ok'=>true]); exit;
+    }
+    if ($api === 'template_delete' && $_SERVER['REQUEST_METHOD']==='POST') {
+        $st=db()->prepare('DELETE FROM templates WHERE id=:id'); $st->bindValue(':id',(int)($_POST['id']??0),SQLITE3_INTEGER); $st->execute();
+        echo json_encode(['ok'=>true]); exit;
+    }
+
+    /* ---- Scheduled sends ---- */
+    if ($api === 'scheduled') {
+        $rows=[]; $res=db()->query('SELECT id,number,content,port,send_at,status FROM scheduled WHERE status="pending" ORDER BY send_at ASC');
+        while($r=$res->fetchArray(SQLITE3_ASSOC))$rows[]=['id'=>(int)$r['id'],'number'=>$r['number'],'content'=>$r['content'],'port'=>(string)$r['port'],'send_at'=>(int)$r['send_at']];
+        echo json_encode(['scheduled'=>$rows]); exit;
+    }
+    if ($api === 'schedule_create' && $_SERVER['REQUEST_METHOD']==='POST') {
+        $to=norm_number($_POST['number']??''); $text=(string)($_POST['content']??'');
+        $port=(string)($_POST['port']??default_port()); if(!valid_port($port))$port=default_port();
+        $at=(int)($_POST['send_at']??0);
+        if($to===''||$text===''||$at<=0){ echo json_encode(['ok'=>false,'error'=>'number, message and time required']); exit; }
+        $st=db()->prepare('INSERT INTO scheduled(number,content,port,send_at,status,created_at) VALUES(:n,:c,:p,:a,"pending",'.time().')');
+        $st->bindValue(':n',$to);$st->bindValue(':c',$text);$st->bindValue(':p',$port);$st->bindValue(':a',$at,SQLITE3_INTEGER);
+        $st->execute(); echo json_encode(['ok'=>true,'id'=>db()->lastInsertRowID()]); exit;
+    }
+    if ($api === 'schedule_cancel' && $_SERVER['REQUEST_METHOD']==='POST') {
+        $st=db()->prepare('UPDATE scheduled SET status="canceled" WHERE id=:id'); $st->bindValue(':id',(int)($_POST['id']??0),SQLITE3_INTEGER); $st->execute();
+        echo json_encode(['ok'=>true]); exit;
+    }
+
     http_response_code(400); echo json_encode(['error'=>'bad api']); exit;
 }
 
@@ -483,7 +526,8 @@ $DIDS = dids();
  .sec{padding:9px 14px 4px;font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);background:#0c1322;position:sticky;top:0}
  .snip{font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
  mark{background:#fde68a;color:#111;border-radius:2px;padding:0 1px}
- .thread{padding:12px 15px;border-bottom:1px solid var(--line);cursor:pointer;display:flex;flex-direction:column;gap:3px}
+ .thread{padding:10px 14px;border-bottom:1px solid var(--line);cursor:pointer;display:flex;gap:10px;align-items:center}
+ .thread .tinfo{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
  .thread:hover{background:#13203a}
  .thread.active{background:#17263f}
  .thread .top{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
@@ -502,10 +546,37 @@ $DIDS = dids();
  .in{align-self:flex-start;background:var(--in);border-bottom-left-radius:4px}
  .out{align-self:flex-end;background:var(--out);border-bottom-right-radius:4px}
  .out.failed{background:#7f1d1d}
- #composer{border-top:1px solid var(--line);padding:12px 14px;display:flex;gap:10px;background:var(--panel)}
- #composer textarea{flex:1;resize:none;height:44px;max-height:120px;padding:11px 13px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font-size:14px;font-family:inherit}
- #composer button{background:var(--blue);border:0;color:#fff;border-radius:12px;padding:0 20px;font-size:14px;font-weight:600;cursor:pointer}
- #composer button:disabled{opacity:.5;cursor:default}
+ #conv{position:relative}
+ #composer{border-top:1px solid var(--line);padding:8px 14px 12px;background:var(--panel)}
+ #ctbar{display:flex;align-items:center;gap:4px;margin-bottom:6px}
+ #ctbar button{background:none;border:0;font-size:17px;cursor:pointer;padding:3px 5px;border-radius:7px;line-height:1}
+ #ctbar button:hover{background:#1b2740}
+ #sigToggle{display:flex;align-items:center;gap:4px;font-size:12px;color:var(--mut);cursor:pointer;user-select:none;margin-left:4px}
+ #counter{margin-left:auto;font-size:11px;color:var(--mut)}
+ #counter.warn{color:#fbbf24}
+ #cbrow{display:flex;gap:10px}
+ #cbrow textarea{flex:1;resize:none;height:44px;max-height:120px;padding:11px 13px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font-size:14px;font-family:inherit}
+ #cbrow button{background:var(--blue);border:0;color:#fff;border-radius:12px;padding:0 20px;font-size:14px;font-weight:600;cursor:pointer}
+ #cbrow button:disabled{opacity:.5;cursor:default}
+ .pop{display:none;position:absolute;left:14px;right:14px;bottom:96px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px;box-shadow:0 8px 30px rgba(0,0,0,.5);z-index:15;max-height:42vh;overflow-y:auto}
+ .pop.open{display:block}
+ #emojiPanel.open{display:flex}
+ .pmut{color:var(--mut);font-size:13px;padding:4px 2px}
+ #emojiPanel{flex-wrap:wrap;gap:3px}
+ #emojiPanel span{font-size:22px;cursor:pointer;padding:3px;border-radius:7px}
+ #emojiPanel span:hover{background:#1b2740}
+ .poph{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut);margin-bottom:8px}
+ .tplitem{display:flex;gap:8px;align-items:flex-start;padding:7px 2px;border-bottom:1px solid var(--line)}
+ .tplitem .tt{flex:1;font-size:13px;cursor:pointer;white-space:pre-wrap;word-break:break-word}
+ .tplitem button{background:#1b2740;border:0;color:var(--txt);border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer}
+ .tplitem button.del{background:#7f1d1d;color:#fff}
+ .tpladd{display:flex;gap:8px;margin-top:8px}
+ .tpladd input{flex:1;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font-size:13px}
+ .tpladd button,.popr button{border:0;border-radius:8px;padding:8px 12px;font-size:13px;font-weight:600;cursor:pointer}
+ .pri{background:var(--blue);color:#fff} .gh{background:#1b2740;color:var(--txt)}
+ #schedPanel input{width:100%;box-sizing:border-box;padding:9px 11px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font-size:14px;margin-bottom:10px}
+ .popr{display:flex;gap:8px;justify-content:flex-end}
+ .av{width:34px;height:34px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;color:#fff}
  .empty{flex:1;display:flex;align-items:center;justify-content:center;color:var(--mut);font-size:14px;text-align:center;padding:20px}
  #toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#1e293b;border:1px solid var(--line);padding:10px 16px;border-radius:10px;font-size:13px;opacity:0;transition:.25s;pointer-events:none;z-index:20}
  #toast.show{opacity:1}
@@ -585,9 +656,26 @@ $DIDS = dids();
   <div class="empty" id="emptyPane">Pick a line, then a conversation — or ✎ New to text someone.</div>
   <div id="conv" style="display:none;flex:1;flex-direction:column;min-height:0">
    <div id="conhead"><button id="backBtn" style="display:none;background:#1b2740;border:0;color:#fff;border-radius:8px;padding:7px 10px;cursor:pointer">‹</button>
+     <div class="av" id="convAv"></div>
      <div><div class="num" id="convNum"></div><div class="sub" id="convSub"></div></div></div>
    <div id="msgs"></div>
-   <div id="composer"><textarea id="box" placeholder="Type a message…" rows="1"></textarea><button id="sendBtn">Send</button></div>
+   <div id="emojiPanel" class="pop"></div>
+   <div id="tplPanel" class="pop"></div>
+   <div id="schedPanel" class="pop">
+     <div class="poph">Schedule message</div>
+     <input type="datetime-local" id="schedWhen">
+     <div class="popr"><button id="schedCancelBtn" class="gh">Cancel</button><button id="schedGo" class="pri">Schedule</button></div>
+   </div>
+   <div id="composer">
+     <div id="ctbar">
+       <button id="emojiBtn" title="Emoji">😊</button>
+       <button id="tplBtn" title="Templates / canned replies">📋</button>
+       <button id="schedBtn" title="Schedule for later">🕐</button>
+       <label id="sigToggle" title="Append your signature"><input type="checkbox" id="sigChk"> ✍ sig</label>
+       <span id="counter"></span>
+     </div>
+     <div id="cbrow"><textarea id="box" placeholder="Type a message…" rows="1"></textarea><button id="sendBtn">Send</button></div>
+   </div>
   </div>
  </div>
  <div id="toast"></div>
@@ -659,6 +747,19 @@ function fmt(ts){if(!ts)return'';const d=new Date(ts*1000),n=new Date();const s=
  return s?d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):d.toLocaleDateString([],{month:'short',day:'numeric'})+' '+d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});}
 function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
 function portLabel(p){const x=DIDS.find(d=>d.port===String(p));return x?x.label:('Port '+p);}
+// ---- avatars ----
+function initials(s){s=(s||'').trim();if(!s)return'#';const p=s.split(/\s+/);let a=(p[0]||'')[0]||'';let b=p.length>1?(p[p.length-1][0]||''):'';const r=(a+b).toUpperCase();return r||(s[0]||'#').toUpperCase();}
+function avColor(key){key=String(key||'');let h=0;for(let i=0;i<key.length;i++)h=(h*31+key.charCodeAt(i))%360;return 'hsl('+h+',42%,46%)';}
+function avatarHtml(name,number){const isNum=/^\+?[\d ()\-]+$/.test(String(name||''));const ini=isNum?'#':initials(name);return `<div class="av" style="background:${avColor(number||name)}">${esc(ini)}</div>`;}
+// ---- signature ----
+function sigText(){try{return localStorage.getItem('sms_sig')||'';}catch(_){return '';}}
+function sigOn(){try{return localStorage.getItem('sms_sig_on')==='1';}catch(_){return false;}}
+function applySig(t){const s=sigText();return (sigOn()&&s)?(t+'\n'+s):t;}
+// ---- SMS segment counter ----
+function smsCount(t){const ucs=/[^\x00-\x7F]/.test(t);const per=ucs?70:160,pm=ucs?67:153;const len=[...t].length;const seg=len===0?0:(len<=per?1:Math.ceil(len/pm));return {len,seg,ucs};}
+function updateCounter(){const t=$('#box').value;const c=smsCount(t);const el=$('#counter');if(!el)return;el.textContent=t?(c.len+' · '+c.seg+' SMS'+(c.ucs?' (unicode)':'')):'';el.classList.toggle('warn',c.seg>1);}
+function insertAtCursor(ta,text){const s=ta.selectionStart??ta.value.length,e=ta.selectionEnd??ta.value.length;ta.value=ta.value.slice(0,s)+text+ta.value.slice(e);ta.selectionStart=ta.selectionEnd=s+text.length;ta.focus();updateCounter();ta.style.height='44px';ta.style.height=Math.min(ta.scrollHeight,120)+'px';}
+function hidePops(){for(const id of ['emojiPanel','tplPanel','schedPanel']){const p=$('#'+id);if(p)p.classList.remove('open');}}
 
 async function loadThreads(){
  if(searchActive) return;   // don't clobber search results
@@ -675,8 +776,8 @@ async function loadThreads(){
   const tag=lineFilter==='*'?`<span class="tag">${esc(t.did)}</span>`:'';
   const title=nameFor(t.number);
   const subNum=hasName(t.number)?` <span style="color:var(--mut);font-weight:400;font-size:12px">${esc(t.number)}</span>`:'';
-  d.innerHTML=`<div class="top"><span class="num">${esc(title)}${subNum}</span><span class="time">${fmt(t.ts)}</span></div>
-   <div class="prev">${esc(pfx)}${esc(t.last||'')}${t.unread?`<span class="badge">${t.unread}</span>`:''}</div>${tag}`;
+  d.innerHTML=`${avatarHtml(title,t.number)}<div class="tinfo"><div class="top"><span class="num">${esc(title)}${subNum}</span><span class="time">${fmt(t.ts)}</span></div>
+   <div class="prev">${esc(pfx)}${esc(t.last||'')}${t.unread?`<span class="badge">${t.unread}</span>`:''}</div>${tag}</div>`;
   box.appendChild(d);
  }
 }
@@ -686,6 +787,7 @@ async function openThread(num,port){
  $('#emptyPane').style.display='none';$('#conv').style.display='flex';
  $('#convNum').textContent=nameFor(num);
  $('#convSub').textContent=(hasName(num)?num+' · ':'')+'via '+portLabel(port);
+ const ca=$('#convAv'); if(ca){ ca.style.background=avColor(num); ca.textContent=(/^\+?[\d ()\-]+$/.test(nameFor(num)))?'#':initials(nameFor(num)); }
  $('#backBtn').style.display=window.innerWidth<=720?'block':'none';
  const r=await fetch('?api=thread&number='+encodeURIComponent(num)+'&port='+encodeURIComponent(port));
  const j=await r.json();renderMsgs(j.messages);loadThreads();
@@ -699,12 +801,13 @@ function bubble(x){
  b.innerHTML=esc(x.content)+`<div class="m">${esc(meta)}</div>`;return b;
 }
 async function send(){
- const box=$('#box');const text=box.value.trim();if(!text||!current)return;
+ const box=$('#box');const raw=box.value.trim();if(!raw||!current)return;
+ const text=applySig(raw);
  $('#sendBtn').disabled=true;
  const fd=new FormData();fd.append('number',current.number);fd.append('content',text);fd.append('port',current.port);
  try{
   const r=await fetch('?api=send',{method:'POST',body:fd});const j=await r.json();
-  box.value='';box.style.height='44px';
+  box.value='';box.style.height='44px';updateCounter();
   $('#msgs').appendChild(bubble({id:j.id,dir:'out',content:text,ts:j.ts,status:j.ok?'sent':'failed'}));
   $('#msgs').scrollTop=$('#msgs').scrollHeight;if(j.id>lastMaxId)lastMaxId=j.id;
   if(!j.ok)toast('Send failed: '+(j.error||'gateway error'));
@@ -725,7 +828,7 @@ async function poll(){
      if(!$('#msgs').querySelector('[data-id="'+x.id+'"]')){$('#msgs').appendChild(bubble(x));$('#msgs').scrollTop=$('#msgs').scrollHeight;}
      if(x.dir==='in')fetch('?api=thread&number='+encodeURIComponent(current.number)+'&port='+encodeURIComponent(current.port));
     }
-    if(x.dir==='in')newIn=true;
+    if(x.dir==='in'){newIn=true;notify(x);}
    }
    if(newIn)toast('New message received');
   }
@@ -914,7 +1017,78 @@ $('#searchClear').onclick=()=>{ $('#search').value=''; onSearch(); $('#search').
 $('#backBtn').onclick=()=>{document.body.classList.remove('viewing');current=null;loadThreads();};
 $('#sendBtn').onclick=send;
 $('#box').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});
-$('#box').addEventListener('input',function(){this.style.height='44px';this.style.height=Math.min(this.scrollHeight,120)+'px';});
+$('#box').addEventListener('input',function(){this.style.height='44px';this.style.height=Math.min(this.scrollHeight,120)+'px';updateCounter();});
+
+// ---- desktop notifications ----
+function notify(x){
+ try{
+  if(!('Notification' in window)||Notification.permission!=='granted')return;
+  // don't notify for the thread you're actively viewing while the tab is focused
+  if(!document.hidden&&current&&x.number===current.number&&String(x.port)===String(current.port))return;
+  const n=new Notification(nameFor(x.number),{body:x.content||'',tag:'sms-'+x.id});
+  n.onclick=()=>{window.focus();openThread(x.number,x.port);n.close();};
+ }catch(_){}
+}
+if('Notification' in window && Notification.permission==='default'){
+ // ask once, on first click anywhere
+ document.addEventListener('click',function ask(){ try{Notification.requestPermission();}catch(_){ } document.removeEventListener('click',ask); },{once:true});
+}
+
+// ---- emoji picker ----
+const EMOJIS='😀 😁 😂 🤣 😊 😍 😘 😎 🤔 😅 🙂 😉 😇 🥰 😋 😜 🤗 🤩 😐 😴 😭 😤 😡 👍 👎 👌 🙏 👏 💪 🙌 👋 🤝 ❤️ 🧡 💛 💚 💙 💜 🔥 ✨ 🎉 🎊 ✅ ❌ ❗ ❓ 💯 🤷 🤦 😏 😬 😳 🥳 🤤 😷 ☕ 🍕 🎁 📞 📱 💬 ⏰ 📍 🚗 ✈️ 🏠 💰 🙄 😔 😢'.split(' ');
+function buildEmoji(){const p=$('#emojiPanel');if(p.dataset.built)return;p.dataset.built='1';for(const e of EMOJIS){const s=document.createElement('span');s.textContent=e;s.onclick=()=>{insertAtCursor($('#box'),e);};p.appendChild(s);}}
+$('#emojiBtn').onclick=(e)=>{e.stopPropagation();const p=$('#emojiPanel');const open=p.classList.contains('open');hidePops();if(!open){buildEmoji();p.classList.add('open');}};
+
+// ---- templates / canned replies ----
+let TEMPLATES=[];
+async function loadTemplates(){try{const r=await fetch('?api=templates');const j=await r.json();TEMPLATES=j.templates||[];}catch(_){}}
+function renderTplPanel(){
+ const p=$('#tplPanel');p.innerHTML='<div class="poph">Canned replies</div>';
+ if(!TEMPLATES.length)p.insertAdjacentHTML('beforeend','<div class="pmut">No templates yet — save one below.</div>');
+ for(const t of TEMPLATES){
+  const row=document.createElement('div');row.className='tplitem';
+  const tt=document.createElement('div');tt.className='tt';tt.textContent=t.text;tt.title='Insert';tt.onclick=()=>{insertAtCursor($('#box'),t.text);hidePops();};
+  const del=document.createElement('button');del.className='del';del.textContent='✕';del.title='Delete';
+  del.onclick=async(e)=>{e.stopPropagation();const fd=new FormData();fd.append('id',t.id);await fetch('?api=template_delete',{method:'POST',body:fd});await loadTemplates();renderTplPanel();};
+  row.appendChild(tt);row.appendChild(del);p.appendChild(row);
+ }
+ const add=document.createElement('div');add.className='tpladd';
+ add.innerHTML='<input id="tplNew" placeholder="Save current message or type one…"><button class="pri" id="tplSave">Save</button>';
+ p.appendChild(add);
+ const ti=add.querySelector('#tplNew'); ti.value=$('#box').value.trim();
+ add.querySelector('#tplSave').onclick=async(e)=>{e.stopPropagation();const v=ti.value.trim();if(!v)return;const fd=new FormData();fd.append('text',v);await fetch('?api=template_save',{method:'POST',body:fd});ti.value='';await loadTemplates();renderTplPanel();};
+ // signature editor
+ p.insertAdjacentHTML('beforeend','<div class="poph" style="margin-top:12px">Signature</div>');
+ const sg=document.createElement('div');sg.className='tpladd';
+ sg.innerHTML='<input id="sigEd" placeholder="— Jay"><button class="gh" id="sigSave">Save</button>';
+ p.appendChild(sg);
+ sg.querySelector('#sigEd').value=sigText();
+ sg.querySelector('#sigSave').onclick=(e)=>{e.stopPropagation();try{localStorage.setItem('sms_sig',sg.querySelector('#sigEd').value);}catch(_){}toast('Signature saved');};
+}
+$('#tplBtn').onclick=async(e)=>{e.stopPropagation();const p=$('#tplPanel');const open=p.classList.contains('open');hidePops();if(!open){await loadTemplates();renderTplPanel();p.classList.add('open');}};
+
+// ---- signature toggle ----
+(function(){const c=$('#sigChk');if(c){c.checked=sigOn();c.onchange=()=>{try{localStorage.setItem('sms_sig_on',c.checked?'1':'0');}catch(_){}if(c.checked&&!sigText())toast('Set a signature in 📋 → Signature');};}})();
+
+// ---- scheduled send ----
+$('#schedBtn').onclick=(e)=>{e.stopPropagation();const p=$('#schedPanel');const open=p.classList.contains('open');hidePops();if(!open){const w=$('#schedWhen');const d=new Date(Date.now()+3600000);w.value=new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);p.classList.add('open');}};
+$('#schedCancelBtn').onclick=(e)=>{e.stopPropagation();hidePops();};
+$('#schedGo').onclick=async(e)=>{
+ e.stopPropagation();
+ if(!current){toast('Open a conversation first');return;}
+ const raw=$('#box').value.trim();if(!raw){toast('Type a message first');return;}
+ const w=$('#schedWhen').value;if(!w){toast('Pick a time');return;}
+ const at=Math.floor(new Date(w).getTime()/1000);
+ if(at*1000<=Date.now()+30000){toast('Pick a time in the future');return;}
+ const fd=new FormData();fd.append('number',current.number);fd.append('content',applySig(raw));fd.append('port',current.port);fd.append('send_at',at);
+ const r=await fetch('?api=schedule_create',{method:'POST',body:fd});const j=await r.json();
+ if(!j.ok){toast(j.error||'Could not schedule');return;}
+ toast('Scheduled for '+new Date(at*1000).toLocaleString());$('#box').value='';$('#box').style.height='44px';updateCounter();hidePops();
+};
+
+// close popovers on outside click / Esc
+document.addEventListener('click',(e)=>{ if(!e.target.closest('#composer') && !e.target.closest('.pop')) hidePops(); });
+document.addEventListener('keydown',(e)=>{ if(e.key==='Escape') hidePops(); });
 
 if(DIDS.length){$('#lineSel').value=DIDS[0].port;}
 loadContacts();

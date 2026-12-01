@@ -292,16 +292,54 @@ function norm_number($n) {
 function store_msg($dir, $number, $content, $port, $status = '') {
     $port = (string)$port;
     if ($port === '') $port = default_port();
+    $ts = time();
     $st = db()->prepare('INSERT INTO messages(dir,number,content,ts,read,status,port) VALUES(:d,:n,:c,:t,:r,:s,:p)');
     $st->bindValue(':d', $dir);
     $st->bindValue(':n', norm_number($number));
     $st->bindValue(':c', (string)$content);
-    $st->bindValue(':t', time(), SQLITE3_INTEGER);
+    $st->bindValue(':t', $ts, SQLITE3_INTEGER);
     $st->bindValue(':r', $dir === 'out' ? 1 : 0, SQLITE3_INTEGER);
     $st->bindValue(':s', $status);
     $st->bindValue(':p', $port);
     $st->execute();
-    return db()->lastInsertRowID();
+    $id = db()->lastInsertRowID();
+    fire_msg_hook($dir, norm_number($number), (string)$content, $port, $status, $id, $ts);
+    return $id;
+}
+
+/* ----------------------------------------- outbound webhooks (n8n) ----- */
+/* POST a JSON event to a configured URL on every inbound/outbound SMS.
+   Short timeouts; failures are swallowed so they never block messaging. */
+function post_hook($url, array $payload, $token = '') {
+    $url = trim($url); if ($url === '') return;
+    $json = json_encode($payload, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+    if (function_exists('curl_init')) {
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => $json,
+            CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'X-Webhook-Token: '.$token],
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 3,
+            CURLOPT_TIMEOUT => 6,
+        ]);
+        curl_exec($ch); curl_close($ch);
+    }
+}
+function fire_msg_hook($dir, $number, $content, $port, $status, $id, $ts) {
+    $url = setting($dir === 'in' ? 'hook_in_url' : 'hook_out_url');
+    if (trim($url) === '') return;
+    post_hook($url, [
+        'event'     => 'sms.'.$dir,
+        'direction' => $dir,
+        'id'        => (int)$id,
+        'number'    => $number,
+        'content'   => $content,
+        'port'      => (string)$port,
+        'line'      => port_label($port),
+        'status'    => $status,
+        'ts'        => (int)$ts,
+    ], setting('hook_token'));
 }
 
 /* ------------------------------------------------------- TG200 send ---- */
@@ -353,6 +391,23 @@ if (isset($_GET['webhook'])) {
     $rp = ($port === '') ? default_port() : $port;
     @apply_rules($src, (string)$msg, $rp);
     echo 'ok';
+    exit;
+}
+
+/* --------------------------------- n8n -> console: send an SMS --------- */
+/* POST/GET ?send_sms=<hook_token>&number=&content=&port=  → sends via TG200.
+   Lets n8n (or any script) send texts for advanced auto-reply rules. */
+if (isset($_GET['send_sms'])) {
+    header('Content-Type: application/json');
+    $tok = setting('hook_token');
+    if ($tok === '' || !hash_equals($tok, (string)$_GET['send_sms'])) { http_response_code(403); echo json_encode(['ok'=>false,'error'=>'forbidden']); exit; }
+    $to   = norm_number($_REQUEST['number'] ?? $_REQUEST['to'] ?? '');
+    $text = (string)($_REQUEST['content'] ?? $_REQUEST['text'] ?? $_REQUEST['message'] ?? '');
+    $port = (string)($_REQUEST['port'] ?? default_port()); if (!valid_port($port)) $port = default_port();
+    if ($to === '' || $text === '') { echo json_encode(['ok'=>false,'error'=>'number and content required']); exit; }
+    $err = null; $ok = tg_send($to, $text, $port, $err);
+    $id = store_msg('out', $to, $text, $port, $ok ? 'sent' : 'failed');
+    echo json_encode($ok ? ['ok'=>true,'id'=>$id] : ['ok'=>false,'error'=>$err ?: 'gateway error','id'=>$id]);
     exit;
 }
 
@@ -614,7 +669,24 @@ if (isset($_GET['api'])) {
             'smtp_secure'=>setting('smtp_secure','tls'),'smtp_user'=>setting('smtp_user'),
             'smtp_from'=>setting('smtp_from'),'smtp_from_name'=>setting('smtp_from_name','SMS Portal'),
             'has_pass'=>setting('smtp_pass')!==''?1:0,
+            'hook_in_url'=>setting('hook_in_url'),'hook_out_url'=>setting('hook_out_url'),
+            'hook_token'=>setting('hook_token'),
         ]]); exit;
+    }
+    if ($api === 'hooks_save' && $_SERVER['REQUEST_METHOD']==='POST') {
+        setting_put('hook_in_url',  trim((string)($_POST['hook_in_url']??'')));
+        setting_put('hook_out_url', trim((string)($_POST['hook_out_url']??'')));
+        setting_put('hook_token',   trim((string)($_POST['hook_token']??'')));
+        echo json_encode(['ok'=>true]); exit;
+    }
+    if ($api === 'hook_test' && $_SERVER['REQUEST_METHOD']==='POST') {
+        $which=(string)($_POST['which']??'in');
+        $url=setting($which==='out'?'hook_out_url':'hook_in_url');
+        if(trim($url)===''){ echo json_encode(['ok'=>false,'error'=>'set the URL first']); exit; }
+        post_hook($url, ['event'=>'sms.'.$which,'direction'=>$which,'id'=>0,'number'=>'+15550000000',
+            'content'=>'Test event from SMS Portal','port'=>default_port(),'line'=>port_label(default_port()),
+            'status'=>$which==='out'?'sent':'','ts'=>time(),'test'=>true], setting('hook_token'));
+        echo json_encode(['ok'=>true]); exit;
     }
     if ($api === 'settings_save' && $_SERVER['REQUEST_METHOD']==='POST') {
         setting_put('smtp_host',trim((string)($_POST['smtp_host']??'')));
@@ -809,6 +881,9 @@ $DIDS = dids();
  .rrow .rtog{width:38px;height:22px;border-radius:11px;border:0;cursor:pointer;background:#39415a;position:relative;flex:none}
  .rrow .rtog.on{background:var(--blue)} .rrow .rtog::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:left .15s} .rrow .rtog.on::after{left:18px}
  .rrow .redit{background:#1b2740;border:0;color:var(--txt);border-radius:7px;padding:6px 10px;font-size:12px;cursor:pointer;flex:none}
+ .hookref{margin-top:14px;padding:12px;background:var(--bg);border:1px solid var(--line);border-radius:10px;font-size:12px;color:var(--mut);line-height:1.6}
+ .hookref code{background:#1b2740;color:var(--txt);padding:2px 6px;border-radius:5px;font-size:11px;word-break:break-all}
+ .hookref b{color:var(--txt)}
  /* contacts modal */
  #cModal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:30}
  #cModal .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;width:480px;max-width:94vw;max-height:88vh;display:flex;flex-direction:column}
@@ -953,7 +1028,7 @@ $DIDS = dids();
  </div></div>
  <div id="rModal"><div class="card">
    <h3>⚙ Rules &amp; Settings <button class="x" id="rClose">✕</button></h3>
-   <div class="rtabs"><button class="rtab on" data-tab="rules">Rules</button><button class="rtab" data-tab="smtp">Email (SMTP)</button></div>
+   <div class="rtabs"><button class="rtab on" data-tab="rules">Rules</button><button class="rtab" data-tab="smtp">Email (SMTP)</button><button class="rtab" data-tab="hooks">Webhooks (n8n)</button></div>
 
    <div id="rTabRules">
      <p class="rmut">When a text comes in, matching rules run automatically — forward it to an email or to another number.</p>
@@ -990,6 +1065,18 @@ $DIDS = dids();
        <input id="smTestTo" placeholder="send test to…" style="flex:1;min-width:150px;margin:0">
        <button id="smTest">Send test</button><button id="smSave" class="pri">Save settings</button>
      </div>
+   </div>
+
+   <div id="rTabHooks" style="display:none">
+     <p class="rmut">Push every message to n8n (or any URL) as JSON, and let n8n send texts back — for advanced automation beyond the built-in rules.</p>
+     <label>Incoming webhook URL <span class="rmut" style="text-transform:none">— POSTed on every received SMS</span></label>
+     <div class="rcond"><input id="hkIn" placeholder="https://n8n.example.com/webhook/sms-in"><button id="hkTestIn" class="redit" style="padding:9px 12px">Test</button></div>
+     <label>Outgoing webhook URL <span class="rmut" style="text-transform:none">— POSTed on every sent SMS</span></label>
+     <div class="rcond"><input id="hkOut" placeholder="https://n8n.example.com/webhook/sms-out"><button id="hkTestOut" class="redit" style="padding:9px 12px">Test</button></div>
+     <label>Shared token <span class="rmut" style="text-transform:none">— sent as X-Webhook-Token, and required for n8n to send</span></label>
+     <input id="hkToken" placeholder="a long random string">
+     <div class="erow"><button id="hkSave" class="pri">Save webhooks</button></div>
+     <div class="hookref" id="hookRef"></div>
    </div>
  </div></div>
 <script>
@@ -1288,6 +1375,7 @@ function rTab(t){
  for(const b of document.querySelectorAll('.rtab')) b.classList.toggle('on',b.dataset.tab===t);
  $('#rTabRules').style.display=t==='rules'?'block':'none';
  $('#rTabSmtp').style.display=t==='smtp'?'block':'none';
+ $('#rTabHooks').style.display=t==='hooks'?'block':'none';
 }
 function matchDesc(r){
  if(r.match_type==='from') return 'from '+r.match_value;
@@ -1360,7 +1448,16 @@ async function loadSettings(){
   $('#smHost').value=s.smtp_host||''; $('#smPort').value=s.smtp_port||'587'; $('#smSecure').value=s.smtp_secure||'tls';
   $('#smUser').value=s.smtp_user||''; $('#smFrom').value=s.smtp_from||''; $('#smFromName').value=s.smtp_from_name||'SMS Portal';
   $('#smPass').value=''; $('#smPass').placeholder=s.has_pass?'•••••••• (saved)':'password';
+  $('#hkIn').value=s.hook_in_url||''; $('#hkOut').value=s.hook_out_url||''; $('#hkToken').value=s.hook_token||'';
+  renderHookRef(s.hook_token||'');
  }catch(_){}
+}
+function renderHookRef(tok){
+ const base=location.origin+location.pathname;
+ const t=tok||'<token>';
+ $('#hookRef').innerHTML=
+  '<b>Payload</b> (JSON POST to your URLs):<br><code>{ "event":"sms.in", "direction":"in", "number":"+9…", "content":"…", "port":"1", "line":"Line 1", "status":"", "id":123, "ts":1733… }</code><br><br>'+
+  '<b>Let n8n send a text</b> (HTTP Request → POST):<br><code>'+esc(base)+'?send_sms='+esc(t)+'</code><br>body params: <code>number</code>, <code>content</code>, <code>port</code>. Requires the shared token above to be set.';
 }
 async function saveSettings(){
  const fd=new FormData();
@@ -1388,6 +1485,23 @@ $('#rSave').onclick=saveRule;
 $('#rDelete').onclick=deleteRule;
 $('#smSave').onclick=saveSettings;
 $('#smTest').onclick=testSmtp;
+async function saveHooks(){
+ const fd=new FormData();
+ fd.append('hook_in_url',$('#hkIn').value.trim());
+ fd.append('hook_out_url',$('#hkOut').value.trim());
+ fd.append('hook_token',$('#hkToken').value.trim());
+ const r=await fetch('?api=hooks_save',{method:'POST',body:fd});const j=await r.json();
+ if(j.ok){ toast('Webhooks saved'); renderHookRef($('#hkToken').value.trim()); } else toast('Could not save');
+}
+async function testHook(which){
+ await saveHooks();
+ const fd=new FormData();fd.append('which',which);
+ const r=await fetch('?api=hook_test',{method:'POST',body:fd});const j=await r.json();
+ toast(j.ok?('Test '+which+' event sent'):('Failed: '+(j.error||'error')));
+}
+$('#hkSave').onclick=saveHooks;
+$('#hkTestIn').onclick=()=>testHook('in');
+$('#hkTestOut').onclick=()=>testHook('out');
 $('#cModal').addEventListener('click',e=>{ if(e.target===$('#cModal')) closeContacts(); });
 $('#cSearch').addEventListener('input',renderContacts);
 $('#cGroup').addEventListener('change',renderContacts);

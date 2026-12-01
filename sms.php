@@ -346,6 +346,9 @@ $DIDS = dids();
  #side header b{font-size:15px;flex:1}
  #side header a,#side header button{background:#1b2740;border:0;color:var(--txt);border-radius:8px;padding:7px 10px;font-size:12px;cursor:pointer;text-decoration:none}
  #newBtn{background:var(--blue)!important}
+ #live{display:inline-block;width:8px;height:8px;border-radius:50%;background:#22c55e;margin-left:4px;vertical-align:middle;box-shadow:0 0 0 0 rgba(34,197,94,.7);animation:pulse 2s infinite}
+ #live.stale{background:#ef4444;animation:none}
+ @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.6)}70%{box-shadow:0 0 0 6px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
  #lineBar{padding:10px 15px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;background:#0c1322}
  #lineBar label{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
  #lineSel{flex:1;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:13px}
@@ -409,7 +412,7 @@ $DIDS = dids();
  @media(max-width:720px){#side{width:100%;min-width:0} body.viewing #side{display:none} body:not(.viewing) #main{display:none}}
 </style></head><body>
  <div id="side">
-  <header><b>📱 SMS Portal</b><button id="contactsBtn" title="Contacts">👤</button><button id="newBtn" title="New message">✎ New</button><a href="?logout=1" title="Sign out">⎋</a></header>
+  <header><b>📱 SMS Portal <span id="live" title="Live — updates automatically"></span></b><button id="contactsBtn" title="Contacts">👤</button><button id="newBtn" title="New message">✎ New</button><a href="?logout=1" title="Sign out">⎋</a></header>
   <div id="lineBar"><label>Line</label>
     <select id="lineSel">
       <option value="*">All lines</option>
@@ -533,6 +536,7 @@ async function poll(){
  try{
   const r=await fetch('?api=poll&after='+lastMaxId);if(r.status===401)return;
   const j=await r.json();
+  const lv=$('#live'); if(lv) lv.classList.remove('stale');
   if(j.messages&&j.messages.length){
    let newIn=false;
    for(const x of j.messages){
@@ -546,7 +550,7 @@ async function poll(){
    if(newIn)toast('New message received');
   }
   loadThreads();   // always refresh the list (order, statuses, names)
- }catch(e){}
+ }catch(e){ const lv=$('#live'); if(lv) lv.classList.add('stale'); }
 }
 $('#lineSel').onchange=function(){lineFilter=this.value;current=null;$('#conv').style.display='none';$('#emptyPane').style.display='flex';loadThreads();};
 // build the "From line" dropdown inside the New-message modal
@@ -636,6 +640,11 @@ $('#box').addEventListener('input',function(){this.style.height='44px';this.styl
 if(DIDS.length){$('#lineSel').value=DIDS[0].port;}
 loadContacts();
 loadThreads();
-setInterval(poll,5000);
+// live updates: poll fast, and whenever the tab regains focus
+let polling=false;
+async function tick(){ if(polling)return; polling=true; try{ await poll(); }finally{ polling=false; } }
+setInterval(tick,2000);
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden) tick(); });
+window.addEventListener('focus',tick);
 </script>
 </body></html>

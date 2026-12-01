@@ -82,8 +82,46 @@ function db() {
             $dp = SQLite3::escapeString(default_port());
             $db->exec("UPDATE messages SET port='$dp' WHERE port='' OR port IS NULL");
         }
+        // phone book
+        $db->exec('CREATE TABLE IF NOT EXISTS contacts(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL DEFAULT "",
+            number TEXT NOT NULL UNIQUE,
+            created_at INTEGER NOT NULL DEFAULT 0
+        )');
     }
     return $db;
+}
+
+/* Parse pasted/imported contacts: vCard (.vcf) or CSV/line "name,number". */
+function parse_contacts_import($text) {
+    $text = (string) $text;
+    $out = [];
+    if (stripos($text, 'BEGIN:VCARD') !== false) {
+        foreach (preg_split('/BEGIN:VCARD/i', $text) as $card) {
+            if (trim($card) === '') continue;
+            $card = "\n" . $card;
+            $name = '';
+            if (preg_match('/\nFN[^:\n]*:(.+)/i', $card, $m)) $name = trim($m[1]);
+            if (preg_match_all('/\nTEL[^:\n]*:(.+)/i', $card, $mm)) {
+                foreach ($mm[1] as $tel) $out[] = ['name' => $name, 'number' => trim($tel)];
+            }
+        }
+        return $out;
+    }
+    $lines = preg_split('/\r\n|\r|\n/', $text);
+    foreach ($lines as $i => $line) {
+        $line = trim($line);
+        if ($line === '') continue;
+        $parts = str_getcsv($line);
+        if (count($parts) === 1) { $out[] = ['name' => '', 'number' => $parts[0]]; continue; }
+        $a = trim((string) $parts[0]); $b = trim((string) $parts[1]);
+        if ($i === 0 && preg_match('/name|number|phone|contact|mobile/i', $a . $b) && !preg_match('/\d/', $a . $b)) continue; // header
+        $da = preg_replace('/[^0-9]/', '', $a); $dbn = preg_replace('/[^0-9]/', '', $b);
+        if (strlen($dbn) >= strlen($da)) $out[] = ['name' => $a, 'number' => $b];
+        else $out[] = ['name' => $b, 'number' => $a];
+    }
+    return $out;
 }
 function norm_number($n) {
     $n = trim((string)$n);
@@ -231,6 +269,49 @@ if (isset($_GET['api'])) {
         exit;
     }
 
+    /* ---- Contacts (phone book) ---- */
+    if ($api === 'contacts') {
+        $rows = [];
+        $res = db()->query('SELECT id,name,number FROM contacts ORDER BY (name=""), name COLLATE NOCASE, number');
+        while ($r = $res->fetchArray(SQLITE3_ASSOC)) $rows[] = ['id'=>(int)$r['id'],'name'=>$r['name'],'number'=>$r['number']];
+        echo json_encode(['contacts'=>$rows]);
+        exit;
+    }
+    if ($api === 'contact_save' && $_SERVER['REQUEST_METHOD']==='POST') {
+        $id=(int)($_POST['id']??0); $name=trim((string)($_POST['name']??'')); $num=norm_number($_POST['number']??'');
+        if ($num==='') { echo json_encode(['ok'=>false,'error'=>'number required']); exit; }
+        if ($id>0) {
+            $st=db()->prepare('UPDATE contacts SET name=:na, number=:nu WHERE id=:id');
+            $st->bindValue(':na',$name); $st->bindValue(':nu',$num); $st->bindValue(':id',$id,SQLITE3_INTEGER);
+        } else {
+            $st=db()->prepare('INSERT INTO contacts(name,number,created_at) VALUES(:na,:nu,:t)
+                ON CONFLICT(number) DO UPDATE SET name=excluded.name');
+            $st->bindValue(':na',$name); $st->bindValue(':nu',$num); $st->bindValue(':t',time(),SQLITE3_INTEGER);
+        }
+        try { $st->execute(); } catch (Exception $e) { echo json_encode(['ok'=>false,'error'=>'number already exists']); exit; }
+        echo json_encode(['ok'=>true]);
+        exit;
+    }
+    if ($api === 'contact_delete' && $_SERVER['REQUEST_METHOD']==='POST') {
+        $st=db()->prepare('DELETE FROM contacts WHERE id=:id'); $st->bindValue(':id',(int)($_POST['id']??0),SQLITE3_INTEGER); $st->execute();
+        echo json_encode(['ok'=>true]);
+        exit;
+    }
+    if ($api === 'contacts_import' && $_SERVER['REQUEST_METHOD']==='POST') {
+        $pairs = parse_contacts_import($_POST['data'] ?? '');
+        $n=0;
+        $st=db()->prepare('INSERT INTO contacts(name,number,created_at) VALUES(:na,:nu,:t)
+            ON CONFLICT(number) DO UPDATE SET name=CASE WHEN excluded.name!="" THEN excluded.name ELSE contacts.name END');
+        foreach ($pairs as $p) {
+            $num=norm_number($p['number']); if ($num==='') continue;
+            $st->reset();
+            $st->bindValue(':na',trim((string)$p['name'])); $st->bindValue(':nu',$num); $st->bindValue(':t',time(),SQLITE3_INTEGER);
+            try { $st->execute(); $n++; } catch (Exception $e) {}
+        }
+        echo json_encode(['ok'=>true,'imported'=>$n]);
+        exit;
+    }
+
     http_response_code(400); echo json_encode(['error'=>'bad api']); exit;
 }
 
@@ -304,10 +385,31 @@ $DIDS = dids();
  #newModal .row button{padding:9px 16px;border:0;border-radius:9px;font-size:14px;font-weight:600;cursor:pointer}
  #newCancel{background:#1b2740;color:var(--txt)}
  #newStart{background:var(--blue);color:#fff}
+ #newNum,#newPick{margin-bottom:10px}
+ /* contacts modal */
+ #cModal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:30}
+ #cModal .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;width:460px;max-width:94vw;max-height:88vh;display:flex;flex-direction:column}
+ #cModal h3{margin:0 0 14px;font-size:16px;display:flex;align-items:center;gap:8px}
+ #cModal h3 .x{margin-left:auto;cursor:pointer;color:var(--mut);background:none;border:0;font-size:18px}
+ .cform{display:flex;gap:8px;margin-bottom:12px}
+ .cform input{flex:1;padding:9px 11px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font-size:14px}
+ .cform button{background:var(--blue);border:0;color:#fff;border-radius:9px;padding:0 16px;font-size:14px;font-weight:600;cursor:pointer}
+ #cList{overflow-y:auto;flex:1;border-top:1px solid var(--line)}
+ .crow{display:flex;align-items:center;gap:10px;padding:10px 4px;border-bottom:1px solid var(--line)}
+ .crow .ci{flex:1;min-width:0}
+ .crow .cn{font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .crow .cnum{font-size:12px;color:var(--mut)}
+ .crow button{background:#1b2740;border:0;color:var(--txt);border-radius:7px;padding:6px 10px;font-size:12px;cursor:pointer}
+ .crow button.del{background:#7f1d1d;color:#fff}
+ .cimp{margin-top:12px;border-top:1px solid var(--line);padding-top:12px}
+ .cimp summary{cursor:pointer;color:var(--mut);font-size:13px}
+ .cimp textarea{width:100%;height:90px;margin-top:8px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font-size:13px;padding:9px;font-family:inherit}
+ .cimp .irow{display:flex;gap:8px;align-items:center;margin-top:8px}
+ .cimp button{background:var(--green);border:0;color:#fff;border-radius:9px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer}
  @media(max-width:720px){#side{width:100%;min-width:0} body.viewing #side{display:none} body:not(.viewing) #main{display:none}}
 </style></head><body>
  <div id="side">
-  <header><b>📱 SMS Portal</b><button id="newBtn" title="New message">✎ New</button><a href="?logout=1" title="Sign out">⎋</a></header>
+  <header><b>📱 SMS Portal</b><button id="contactsBtn" title="Contacts">👤</button><button id="newBtn" title="New message">✎ New</button><a href="?logout=1" title="Sign out">⎋</a></header>
   <div id="lineBar"><label>Line</label>
     <select id="lineSel">
       <option value="*">All lines</option>
@@ -332,8 +434,26 @@ $DIDS = dids();
  <div id="newModal"><div class="card">
    <h3>New message</h3>
    <div id="newLineWrap"><label>From line</label><select id="newLine"></select></div>
+   <label>Contact</label><select id="newPick"><option value="">— type a number, or pick a contact —</option></select>
    <label>To</label><input id="newNum" placeholder="Phone number, e.g. +968…" inputmode="tel" autocomplete="off">
    <div class="row"><button id="newCancel">Cancel</button><button id="newStart">Start</button></div>
+ </div></div>
+ <div id="cModal"><div class="card">
+   <h3>👤 Contacts <button class="x" id="cClose">✕</button></h3>
+   <div class="cform">
+     <input id="cName" placeholder="Name">
+     <input id="cNum" placeholder="Number e.g. +968…" inputmode="tel">
+     <button id="cAdd">Add</button>
+   </div>
+   <div id="cList"></div>
+   <details class="cimp">
+     <summary>Import contacts (CSV or phone vCard)</summary>
+     <textarea id="cImpText" placeholder="Paste here. CSV: one per line  name,+968xxxxxxx   — or paste a .vcf export."></textarea>
+     <div class="irow">
+       <input type="file" id="cImpFile" accept=".csv,.vcf,.txt,text/csv,text/vcard">
+       <button id="cImpBtn">Import</button>
+     </div>
+   </details>
  </div></div>
 <script>
 const DIDS = <?php echo json_encode(array_values($DIDS)); ?>;
@@ -341,7 +461,17 @@ const $ = s => document.querySelector(s);
 let current = null;        // {number, port}
 let lineFilter = DIDS.length ? DIDS[0].port : '*';  // selected line (port) or '*'
 let lastMaxId = 0;
+let CONTACTS = [];         // [{id,name,number}]
+let CMAP = {};             // normalized number -> name
 
+function normNum(n){n=String(n==null?'':n).trim();const plus=n[0]==='+'?'+':'';return plus+n.replace(/[^0-9]/g,'');}
+function nameFor(num){const k=normNum(num);return (CMAP[k]&&CMAP[k].length)?CMAP[k]:(num||'(unknown)');}
+function hasName(num){const k=normNum(num);return !!(CMAP[k]&&CMAP[k].length);}
+async function loadContacts(){
+ try{const r=await fetch('?api=contacts');if(!r.ok)return;const j=await r.json();
+  CONTACTS=j.contacts||[];CMAP={};for(const c of CONTACTS)if(c.number)CMAP[normNum(c.number)]=c.name||'';
+  buildContactPicker();}catch(e){}
+}
 function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('show');setTimeout(()=>e.classList.remove('show'),2600);}
 function fmt(ts){if(!ts)return'';const d=new Date(ts*1000),n=new Date();const s=d.toDateString()===n.toDateString();
  return s?d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):d.toLocaleDateString([],{month:'short',day:'numeric'})+' '+d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});}
@@ -360,7 +490,9 @@ async function loadThreads(){
   d.onclick=()=>openThread(t.number,t.port);
   const pfx=t.dir==='out'?'You: ':'';
   const tag=lineFilter==='*'?`<span class="tag">${esc(t.did)}</span>`:'';
-  d.innerHTML=`<div class="top"><span class="num">${esc(t.number||'(unknown)')}</span><span class="time">${fmt(t.ts)}</span></div>
+  const title=nameFor(t.number);
+  const subNum=hasName(t.number)?` <span style="color:var(--mut);font-weight:400;font-size:12px">${esc(t.number)}</span>`:'';
+  d.innerHTML=`<div class="top"><span class="num">${esc(title)}${subNum}</span><span class="time">${fmt(t.ts)}</span></div>
    <div class="prev">${esc(pfx)}${esc(t.last||'')}${t.unread?`<span class="badge">${t.unread}</span>`:''}</div>${tag}`;
   box.appendChild(d);
  }
@@ -369,7 +501,8 @@ async function loadThreads(){
 async function openThread(num,port){
  current={number:num,port:String(port)};document.body.classList.add('viewing');
  $('#emptyPane').style.display='none';$('#conv').style.display='flex';
- $('#convNum').textContent=num||'(unknown)';$('#convSub').textContent='via '+portLabel(port);
+ $('#convNum').textContent=nameFor(num);
+ $('#convSub').textContent=(hasName(num)?num+' · ':'')+'via '+portLabel(port);
  $('#backBtn').style.display=window.innerWidth<=720?'block':'none';
  const r=await fetch('?api=thread&number='+encodeURIComponent(num)+'&port='+encodeURIComponent(port));
  const j=await r.json();renderMsgs(j.messages);loadThreads();
@@ -410,9 +543,9 @@ async function poll(){
     }
     if(x.dir==='in')newIn=true;
    }
-   loadThreads();
    if(newIn)toast('New message received');
-  }else if(j.maxid>lastMaxId){lastMaxId=j.maxid;loadThreads();}
+  }
+  loadThreads();   // always refresh the list (order, statuses, names)
  }catch(e){}
 }
 $('#lineSel').onchange=function(){lineFilter=this.value;current=null;$('#conv').style.display='none';$('#emptyPane').style.display='flex';loadThreads();};
@@ -426,7 +559,8 @@ $('#lineSel').onchange=function(){lineFilter=this.value;current=null;$('#conv').
 function openNew(){
  const pre = (lineFilter!=='*') ? lineFilter : DIDS[0].port;
  $('#newLine').value=pre;
- $('#newNum').value='';
+ $('#newNum').value=''; const np=$('#newPick'); if(np) np.value='';
+ buildContactPicker();
  $('#newModal').style.display='flex';
  setTimeout(()=>$('#newNum').focus(),50);
 }
@@ -444,12 +578,63 @@ $('#newCancel').onclick=closeNew;
 $('#newStart').onclick=startNew;
 $('#newNum').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();startNew();}});
 $('#newModal').addEventListener('click',e=>{if(e.target===$('#newModal'))closeNew();});
+
+// contact picker inside the New-message modal
+function buildContactPicker(){
+ const sel=$('#newPick'); if(!sel) return;
+ sel.innerHTML='<option value="">— type a number, or pick a contact —</option>';
+ for(const c of CONTACTS){const o=document.createElement('option');o.value=c.number;o.textContent=(c.name?c.name+'  ':'')+'('+c.number+')';sel.appendChild(o);}
+}
+$('#newPick').onchange=function(){ if(this.value){ $('#newNum').value=this.value; } };
+
+// contacts manager
+function openContacts(){ loadContacts().then(renderContacts); resetCForm(); $('#cModal').style.display='flex'; }
+function closeContacts(){ $('#cModal').style.display='none'; }
+function resetCForm(){ $('#cName').value=''; $('#cNum').value=''; delete $('#cAdd').dataset.editId; $('#cAdd').textContent='Add'; }
+function renderContacts(){
+ const box=$('#cList'); box.innerHTML='';
+ if(!CONTACTS.length){ box.innerHTML='<div class="empty" style="padding:20px">No contacts yet. Add one above, or import.</div>'; return; }
+ for(const c of CONTACTS){
+  const row=document.createElement('div'); row.className='crow';
+  row.innerHTML=`<div class="ci"><div class="cn">${esc(c.name||'(no name)')}</div><div class="cnum">${esc(c.number)}</div></div>`;
+  const edit=document.createElement('button'); edit.textContent='Edit';
+  edit.onclick=()=>{ $('#cName').value=c.name||''; $('#cNum').value=c.number; $('#cAdd').dataset.editId=c.id; $('#cAdd').textContent='Save'; $('#cName').focus(); };
+  const del=document.createElement('button'); del.textContent='Delete'; del.className='del';
+  del.onclick=async()=>{ const fd=new FormData(); fd.append('id',c.id); await fetch('?api=contact_delete',{method:'POST',body:fd}); await loadContacts(); renderContacts(); loadThreads(); };
+  row.appendChild(edit); row.appendChild(del); box.appendChild(row);
+ }
+}
+async function saveContact(){
+ const name=$('#cName').value.trim(), num=$('#cNum').value.trim();
+ if(!num){ $('#cNum').focus(); return; }
+ const fd=new FormData(); fd.append('name',name); fd.append('number',num);
+ const eid=$('#cAdd').dataset.editId; if(eid) fd.append('id',eid);
+ const r=await fetch('?api=contact_save',{method:'POST',body:fd}); const j=await r.json();
+ if(!j.ok){ toast(j.error||'Could not save'); return; }
+ resetCForm(); await loadContacts(); renderContacts(); loadThreads();
+}
+async function importContacts(text){
+ if(!text.trim()){ toast('Nothing to import'); return; }
+ const fd=new FormData(); fd.append('data',text);
+ const r=await fetch('?api=contacts_import',{method:'POST',body:fd}); const j=await r.json();
+ toast('Imported '+(j.imported||0)+' contact(s)');
+ $('#cImpText').value=''; await loadContacts(); renderContacts(); loadThreads();
+}
+$('#contactsBtn').onclick=openContacts;
+$('#cClose').onclick=closeContacts;
+$('#cModal').addEventListener('click',e=>{ if(e.target===$('#cModal')) closeContacts(); });
+$('#cAdd').onclick=saveContact;
+$('#cNum').addEventListener('keydown',e=>{ if(e.key==='Enter'){e.preventDefault();saveContact();} });
+$('#cImpBtn').onclick=()=>importContacts($('#cImpText').value);
+$('#cImpFile').addEventListener('change',function(){ const f=this.files[0]; if(!f) return; const rd=new FileReader(); rd.onload=()=>importContacts(String(rd.result)); rd.readAsText(f); });
+
 $('#backBtn').onclick=()=>{document.body.classList.remove('viewing');current=null;loadThreads();};
 $('#sendBtn').onclick=send;
 $('#box').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});
 $('#box').addEventListener('input',function(){this.style.height='44px';this.style.height=Math.min(this.scrollHeight,120)+'px';});
 
 if(DIDS.length){$('#lineSel').value=DIDS[0].port;}
+loadContacts();
 loadThreads();
 setInterval(poll,5000);
 </script>
